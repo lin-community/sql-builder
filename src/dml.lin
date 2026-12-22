@@ -1,0 +1,443 @@
+//! Fluent parameterized `INSERT`, `UPDATE`, and `DELETE` builders with full-table safety guards.
+
+/// A single `column = value` assignment used by `UpdateBuilder`.
+pub struct SetClause {
+	pub column: String
+	pub value: SqlParam
+}
+
+def SetClause {
+	/// Creates an assignment with `column` and bound `value`.
+	pub fun New(column: String, value: SqlParam) -> SetClause {
+		SetClause{ column: column; value: value }
+	}
+}
+
+/// Builder for a parameterized `INSERT` statement (single or batch rows).
+pub struct InsertBuilder {
+	table: String
+	columns: List[String]
+	rows: List[List[SqlParam]]
+	conflictDoNothing: Bool
+	returning: List[String]
+}
+
+def InsertBuilder {
+	/// Creates an empty INSERT builder.
+	pub fun New() -> InsertBuilder {
+		InsertBuilder{
+			table: ""
+			columns: []
+			rows: []
+			conflictDoNothing: false
+			returning: []
+		}
+	}
+
+	/// Sets the target table.
+	pub fun Table(self, table: String) -> InsertBuilder {
+		var b = self
+		b.table = table
+		b
+	}
+
+	/// Alias for `Table`.
+	pub fun Into(self, table: String) -> InsertBuilder {
+		self.Table(table)
+	}
+
+	/// Replaces the target column list.
+	pub fun Columns(self, columns: List[String]) -> InsertBuilder {
+		var b = self
+		b.columns = CloneList[String](columns)
+		b
+	}
+
+	/// Appends a target column.
+	pub fun Column(self, column: String) -> InsertBuilder {
+		var b = self
+		b.columns = AppendOne[String](self.columns, column)
+		b
+	}
+
+	/// Appends one row of bound values.
+	pub fun Value(self, row: List[SqlParam]) -> InsertBuilder {
+		var b = self
+		let rows = List[List[SqlParam]].WithCapacity(self.rows.Len() + 1)
+		rows.AppendSlice(self.rows.AsSlice())
+		rows.Push(row)
+		b.rows = rows
+		b
+	}
+
+	/// Appends a batch of rows of bound values.
+	pub fun Values(self, rows: List[List[SqlParam]]) -> InsertBuilder {
+		var b = self
+		let merged = List[List[SqlParam]].WithCapacity(self.rows.Len() + rows.Len())
+		merged.AppendSlice(self.rows.AsSlice())
+		merged.AppendSlice(rows.AsSlice())
+		b.rows = merged
+		b
+	}
+
+	/// Adds conflict-ignore semantics: PostgreSQL/SQLite emit `ON CONFLICT DO NOTHING`,
+	/// MySQL emits `INSERT IGNORE INTO`.
+	pub fun OnConflictDoNothing(self) -> InsertBuilder {
+		var b = self
+		b.conflictDoNothing = true
+		b
+	}
+
+	/// Adds a `RETURNING` column list.
+	pub fun Returning(self, columns: List[String]) -> InsertBuilder {
+		var b = self
+		b.returning = CloneList[String](columns)
+		b
+	}
+
+	/// Renders the INSERT statement for `dialect` with default `SqlLimits`.
+	pub fun Build(self, dialect: Dialect) -> BuiltSql ! SqlBuilderError {
+		self.BuildWith(dialect, SqlLimits.Default())
+	}
+
+	/// Renders the INSERT statement for `dialect` with explicit `limits`.
+	pub fun BuildWith(self, dialect: Dialect, limits: SqlLimits) -> BuiltSql ! SqlBuilderError {
+		if self.table.Len() == 0 {
+			return .Err(SqlBuilderError.EmptyQuery("sql-builder: INSERT requires Table(name)"))
+		}
+		if self.rows.Len() == 0 {
+			return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT requires at least one row"))
+		}
+		try CheckColumnBudget(self.columns.Len(), limits)
+		try CheckColumnBudget(self.returning.Len(), limits)
+
+		let columnCount = self.columns.Len()
+		let width = if columnCount == 0 { self.rows[0].Len() } else { columnCount }
+		if width == 0 {
+			return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT rows must contain at least one value"))
+		}
+		var ri: I64 = 0
+		for ri < self.rows.Len() {
+			let row = self.rows[ri]
+			if row.Len() != width {
+				return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT row width does not match column count"))
+			}
+			ri += 1
+		}
+
+		if self.rows.Len() > limits.maxParams / width {
+			return .Err(SqlBuilderError.LimitExceeded("sql-builder: parameter limit exceeded (max " + limits.maxParams.ToString() + ")"))
+		}
+		let totalParams = self.rows.Len() * width
+		var sqlCap = 160 + self.rows.Len() * (width * 6 + 8)
+		let maxCap = limits.maxSqlBytes + 64
+		if maxCap > 64 && sqlCap > maxCap {
+			sqlCap = maxCap
+		}
+		if sqlCap < 64 {
+			sqlCap = 64
+		}
+		let sb = StringBuilder.WithCapacity(sqlCap)
+		let params = List[SqlParam].WithCapacity(totalParams)
+		let useInsertIgnore = self.conflictDoNothing && (match dialect {
+			.Mysql => true
+			_ => false
+		})
+		if useInsertIgnore {
+			sb.Append("INSERT IGNORE INTO ")
+		} else {
+			sb.Append("INSERT INTO ")
+		}
+		try AppendIdent(sb, dialect, self.table)
+		if columnCount > 0 {
+			sb.Append(" (")
+			try AppendColumnList(sb, dialect, self.columns)
+			sb.Append(")")
+		}
+		sb.Append(" VALUES ")
+
+		ri = 0
+		for ri < self.rows.Len() {
+			if ri > 0 {
+				sb.Append(", ")
+			}
+			let row = self.rows[ri]
+			sb.Append("(")
+			var ci: I64 = 0
+			for ci < row.Len() {
+				if ci > 0 {
+					sb.Append(", ")
+				}
+				try AppendBoundParam(sb, params, dialect, limits, row[ci])
+				ci += 1
+			}
+			sb.Append(")")
+			ri += 1
+		}
+
+		if self.conflictDoNothing && !useInsertIgnore {
+			sb.Append(" ON CONFLICT DO NOTHING")
+		}
+		if self.returning.Len() > 0 {
+			sb.Append(" RETURNING ")
+			try AppendColumnList(sb, dialect, self.returning)
+		}
+		try CheckSqlBytes(sb, limits)
+		.Ok(BuiltSql{ sql: sb.Build(); params: params })
+	}
+}
+
+/// Builder for a parameterized `UPDATE` statement. Full-table updates are rejected unless
+/// `AllowFullTable()` or `UnsafeUpdateWithoutWhere()` is called explicitly.
+pub struct UpdateBuilder {
+	table: String
+	sets: List[SetClause]
+	wheres: List[Cond]
+	allowFullTable: Bool
+	returning: List[String]
+}
+
+def UpdateBuilder {
+	/// Creates an empty UPDATE builder.
+	pub fun New() -> UpdateBuilder {
+		UpdateBuilder{
+			table: ""
+			sets: []
+			wheres: []
+			allowFullTable: false
+			returning: []
+		}
+	}
+
+	/// Sets the target table.
+	pub fun Table(self, table: String) -> UpdateBuilder {
+		var b = self
+		b.table = table
+		b
+	}
+
+	/// Appends a `column = value` assignment.
+	pub fun Set(self, column: String, value: SqlParam) -> UpdateBuilder {
+		var b = self
+		b.sets = AppendOne[SetClause](self.sets, SetClause.New(column, value))
+		b
+	}
+
+	/// Appends `column = NULL`.
+	pub fun SetNull(self, column: String) -> UpdateBuilder {
+		self.Set(column, SqlParam.Null)
+	}
+
+	/// Appends a WHERE condition (multiple calls are combined with `AND`).
+	pub fun Where(self, cond: Cond) -> UpdateBuilder {
+		var b = self
+		b.wheres = AppendOne[Cond](self.wheres, cond)
+		b
+	}
+
+	/// Appends `column = value` to WHERE.
+	pub fun WhereEq(self, column: String, value: SqlParam) -> UpdateBuilder {
+		self.Where(Cond.Eq(column, value))
+	}
+
+	/// Appends `column = text` to WHERE.
+	pub fun WhereEqText(self, column: String, value: String) -> UpdateBuilder {
+		self.Where(Cond.Eq(column, SqlParam.Text(value)))
+	}
+
+	/// Appends `column = int` to WHERE.
+	pub fun WhereEqInt(self, column: String, value: I64) -> UpdateBuilder {
+		self.Where(Cond.Eq(column, SqlParam.Int(value)))
+	}
+
+	/// Appends `column IN (values...)` to WHERE.
+	pub fun WhereIn(self, column: String, values: List[SqlParam]) -> UpdateBuilder {
+		self.Where(Cond.In(column, values))
+	}
+
+	/// Appends `column NOT IN (values...)` to WHERE.
+	pub fun WhereNotIn(self, column: String, values: List[SqlParam]) -> UpdateBuilder {
+		self.Where(Cond.NotIn(column, values))
+	}
+
+	/// Explicitly allows an UPDATE without a WHERE clause.
+	pub fun AllowFullTable(self) -> UpdateBuilder {
+		var b = self
+		b.allowFullTable = true
+		b
+	}
+
+	/// Explicit audited opt-in for a full-table UPDATE (alias of `AllowFullTable`).
+	pub fun UnsafeUpdateWithoutWhere(self) -> UpdateBuilder {
+		self.AllowFullTable()
+	}
+
+	/// Adds a `RETURNING` column list.
+	pub fun Returning(self, columns: List[String]) -> UpdateBuilder {
+		var b = self
+		b.returning = CloneList[String](columns)
+		b
+	}
+
+	/// Renders the UPDATE statement for `dialect` with default `SqlLimits`.
+	pub fun Build(self, dialect: Dialect) -> BuiltSql ! SqlBuilderError {
+		self.BuildWith(dialect, SqlLimits.Default())
+	}
+
+	/// Renders the UPDATE statement for `dialect` with explicit `limits`.
+	pub fun BuildWith(self, dialect: Dialect, limits: SqlLimits) -> BuiltSql ! SqlBuilderError {
+		if self.table.Len() == 0 {
+			return .Err(SqlBuilderError.EmptyQuery("sql-builder: UPDATE requires Table(name)"))
+		}
+		if self.sets.Len() == 0 {
+			return .Err(SqlBuilderError.EmptySet("sql-builder: UPDATE requires at least one Set assignment"))
+		}
+		try CheckColumnBudget(self.sets.Len(), limits)
+		try CheckColumnBudget(self.returning.Len(), limits)
+		if self.wheres.Len() == 0 && !self.allowFullTable {
+			return .Err(SqlBuilderError.UnsafeUpdateWithoutWhere("sql-builder: UPDATE without WHERE rejected (use Where(...) or explicit AllowFullTable()/UnsafeUpdateWithoutWhere())"))
+		}
+
+		let sb = StringBuilder.WithCapacity(192)
+		let params = List[SqlParam].WithCapacity(8 + self.wheres.Len() * 2)
+		sb.Append("UPDATE ")
+		try AppendIdent(sb, dialect, self.table)
+		sb.Append(" SET ")
+		var si: I64 = 0
+		for si < self.sets.Len() {
+			if si > 0 {
+				sb.Append(", ")
+			}
+			let clause = self.sets[si]
+			try AppendIdent(sb, dialect, clause.column)
+			sb.Append(" = ")
+			try AppendBoundParam(sb, params, dialect, limits, clause.value)
+			si += 1
+		}
+		if self.wheres.Len() > 0 {
+			sb.Append(" WHERE ")
+			try AppendCondList(sb, params, dialect, limits, 0, self.wheres)
+		}
+		if self.returning.Len() > 0 {
+			sb.Append(" RETURNING ")
+			try AppendColumnList(sb, dialect, self.returning)
+		}
+		try CheckSqlBytes(sb, limits)
+		.Ok(BuiltSql{ sql: sb.Build(); params: params })
+	}
+}
+
+/// Builder for a parameterized `DELETE` statement. Full-table deletes are rejected unless
+/// `AllowFullTable()` or `UnsafeDeleteWithoutWhere()` is called explicitly.
+pub struct DeleteBuilder {
+	table: String
+	wheres: List[Cond]
+	allowFullTable: Bool
+	returning: List[String]
+}
+
+def DeleteBuilder {
+	/// Creates an empty DELETE builder.
+	pub fun New() -> DeleteBuilder {
+		DeleteBuilder{
+			table: ""
+			wheres: []
+			allowFullTable: false
+			returning: []
+		}
+	}
+
+	/// Sets the target table.
+	pub fun Table(self, table: String) -> DeleteBuilder {
+		var b = self
+		b.table = table
+		b
+	}
+
+	/// Alias for `Table`.
+	pub fun From(self, table: String) -> DeleteBuilder {
+		self.Table(table)
+	}
+
+	/// Appends a WHERE condition (multiple calls are combined with `AND`).
+	pub fun Where(self, cond: Cond) -> DeleteBuilder {
+		var b = self
+		b.wheres = AppendOne[Cond](self.wheres, cond)
+		b
+	}
+
+	/// Appends `column = value` to WHERE.
+	pub fun WhereEq(self, column: String, value: SqlParam) -> DeleteBuilder {
+		self.Where(Cond.Eq(column, value))
+	}
+
+	/// Appends `column = text` to WHERE.
+	pub fun WhereEqText(self, column: String, value: String) -> DeleteBuilder {
+		self.Where(Cond.Eq(column, SqlParam.Text(value)))
+	}
+
+	/// Appends `column = int` to WHERE.
+	pub fun WhereEqInt(self, column: String, value: I64) -> DeleteBuilder {
+		self.Where(Cond.Eq(column, SqlParam.Int(value)))
+	}
+
+	/// Appends `column IN (values...)` to WHERE.
+	pub fun WhereIn(self, column: String, values: List[SqlParam]) -> DeleteBuilder {
+		self.Where(Cond.In(column, values))
+	}
+
+	/// Appends `column NOT IN (values...)` to WHERE.
+	pub fun WhereNotIn(self, column: String, values: List[SqlParam]) -> DeleteBuilder {
+		self.Where(Cond.NotIn(column, values))
+	}
+
+	/// Explicitly allows a DELETE without a WHERE clause.
+	pub fun AllowFullTable(self) -> DeleteBuilder {
+		var b = self
+		b.allowFullTable = true
+		b
+	}
+
+	/// Explicit audited opt-in for a full-table DELETE (alias of `AllowFullTable`).
+	pub fun UnsafeDeleteWithoutWhere(self) -> DeleteBuilder {
+		self.AllowFullTable()
+	}
+
+	/// Adds a `RETURNING` column list.
+	pub fun Returning(self, columns: List[String]) -> DeleteBuilder {
+		var b = self
+		b.returning = CloneList[String](columns)
+		b
+	}
+
+	/// Renders the DELETE statement for `dialect` with default `SqlLimits`.
+	pub fun Build(self, dialect: Dialect) -> BuiltSql ! SqlBuilderError {
+		self.BuildWith(dialect, SqlLimits.Default())
+	}
+
+	/// Renders the DELETE statement for `dialect` with explicit `limits`.
+	pub fun BuildWith(self, dialect: Dialect, limits: SqlLimits) -> BuiltSql ! SqlBuilderError {
+		if self.table.Len() == 0 {
+			return .Err(SqlBuilderError.EmptyQuery("sql-builder: DELETE requires Table(name)"))
+		}
+		try CheckColumnBudget(self.returning.Len(), limits)
+		if self.wheres.Len() == 0 && !self.allowFullTable {
+			return .Err(SqlBuilderError.UnsafeUpdateWithoutWhere("sql-builder: DELETE without WHERE rejected (use Where(...) or explicit AllowFullTable()/UnsafeDeleteWithoutWhere())"))
+		}
+
+		let sb = StringBuilder.WithCapacity(160)
+		let params = List[SqlParam].WithCapacity(8 + self.wheres.Len() * 2)
+		sb.Append("DELETE FROM ")
+		try AppendIdent(sb, dialect, self.table)
+		if self.wheres.Len() > 0 {
+			sb.Append(" WHERE ")
+			try AppendCondList(sb, params, dialect, limits, 0, self.wheres)
+		}
+		if self.returning.Len() > 0 {
+			sb.Append(" RETURNING ")
+			try AppendColumnList(sb, dialect, self.returning)
+		}
+		try CheckSqlBytes(sb, limits)
+		.Ok(BuiltSql{ sql: sb.Build(); params: params })
+	}
+}

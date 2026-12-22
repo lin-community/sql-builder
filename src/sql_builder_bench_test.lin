@@ -1,0 +1,130 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchMigration(v: I64) -> Migration {
+	Migration.New(v, "m" + v.ToString(), "CREATE TABLE t" + v.ToString() + " (id BIGINT)", "DROP TABLE t" + v.ToString())
+}
+
+fun BenchBuildReverseMigrations() -> List[Migration] {
+	let out = List[Migration].WithCapacity(100)
+	var v: I64 = 100
+	for v >= 1 {
+		out.Push(BenchMigration(v))
+		v -= 1
+	}
+	out
+}
+
+fun BenchBuildInterleavedMigrations() -> List[Migration] {
+	let out = List[Migration].WithCapacity(100)
+	var v: I64 = 50
+	for v >= 1 {
+		out.Push(BenchMigration(v * 2))
+		out.Push(BenchMigration(v * 2 - 1))
+		v -= 1
+	}
+	out
+}
+
+fun BenchAppliedRange(fromV: I64, toV: I64) -> List[AppliedMigration] {
+	let out = List[AppliedMigration].WithCapacity(toV - fromV + 1)
+	var v: I64 = fromV
+	for v <= toV {
+		out.Push(AppliedMigration.For(BenchMigration(v)))
+		v += 1
+	}
+	out
+}
+
+@Bench
+fun BenchSelectSimple3Params(b: ^testing.Bench) {
+	let tables: List[String] = ["users", "orders", "sessions", "accounts"]
+	let names: List[String] = ["alice", "bob", "carol", "dave"]
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let c = counter[0]
+		let idx = c % 4
+		let q = SelectBuilder.New().From(tables[idx]).Columns(["id", "name", "email"]).WhereEq("tenant_id", SqlParam.Int(c)).WhereEq("name", SqlParam.Text(names[idx])).WhereEq("active", SqlParam.Bool(true)).Limit(1)
+		let built = match q.Build(.Postgres) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench simple select: " + e.ToString())
+		}
+		b.Keep(built.sql.Len() + built.params.Len())
+		counter.Set(0, c + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchSelectComplex10Params2Joins(b: ^testing.Bench) {
+	let tables: List[String] = ["users", "accounts", "teams", "orgs"]
+	let countries: List[String] = ["US", "DE", "JP", "BR"]
+	let dialects: List[Dialect] = [Dialect.Postgres, Dialect.Mysql, Dialect.Sqlite]
+	let roles: List[SqlParam] = [SqlParam.Text("admin"), SqlParam.Text("editor")]
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let c = counter[0]
+		let idx = c % 4
+		let dialect = dialects[c % 3]
+		let q = SelectBuilder.New().From(tables[idx]).Columns(["u.id", "u.name", "o.total", "i.sku"]).Distinct().Join(.Left, "orders", "orders.user_id", "u.id").Join(.Inner, "items", "items.order_id", "orders.id").WhereEq("u.active", SqlParam.Bool(true)).WhereEq("u.tenant_id", SqlParam.Int(c)).WhereIn("u.role", roles).Where(Cond.Or([Cond.Eq("u.country", SqlParam.Text(countries[idx])), Cond.Gt("u.age", SqlParam.Int(18 + c % 50))])).Where(Cond.Between("u.created_at", SqlParam.Int(1000), SqlParam.Int(2000 + c % 500))).GroupBy(["u.id", "u.name", "o.total", "i.sku"]).Having(Cond.Gt("o.total", SqlParam.Int(100 + c % 200))).Having(Cond.Lt("o.discount", SqlParam.Int(50))).OrderBy(OrderBy.Desc("o.total")).Limit(25).Offset(50)
+		let built = match q.Build(dialect) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench complex select: " + e.ToString())
+		}
+		b.Keep(built.sql.Len() + built.params.Len())
+		counter.Set(0, c + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchInsertBatch100Rows(b: ^testing.Bench) {
+	let rows = List[List[SqlParam]].WithCapacity(100)
+	var r: I64 = 0
+	for r < 100 {
+		let row: List[SqlParam] = [SqlParam.Int(r), SqlParam.Text("row-" + r.ToString()), SqlParam.Bool(r % 2 == 0), SqlParam.Float(r as F64 / 10.0)]
+		rows.Push(row)
+		r += 1
+	}
+	let tables: List[String] = ["users", "audit", "events", "metrics"]
+	let dialects: List[Dialect] = [Dialect.Postgres, Dialect.Mysql, Dialect.Sqlite]
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let c = counter[0]
+		let bld = InsertBuilder.New().Table(tables[c % 4]).Columns(["id", "name", "active", "score"]).Values(rows)
+		let built = match bld.Build(dialects[c % 3]) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench insert batch: " + e.ToString())
+		}
+		b.Keep(built.sql.Len() + built.params.Len())
+		counter.Set(0, c + 1)
+	})
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchMigrationPlan100Versions(b: ^testing.Bench) {
+	let reverse = BenchBuildReverseMigrations()
+	let interleaved = BenchBuildInterleavedMigrations()
+	let appliedA = BenchAppliedRange(1, 50)
+	let appliedB = BenchAppliedRange(76, 100)
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let c = counter[0]
+		let useA = c % 2 == 0
+		let migrations = if useA { reverse } else { interleaved }
+		let applied = if useA { appliedA } else { appliedB }
+		let plan = match PlanUp(migrations, applied) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench migration plan: " + e.ToString())
+		}
+		var sum: I64 = 0
+		for m in plan {
+			sum += m.version
+		}
+		b.Keep(plan.Len() + sum)
+		counter.Set(0, c + 1)
+	})
+	b.Keep(counter[0])
+}

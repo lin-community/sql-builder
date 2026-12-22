@@ -1,0 +1,262 @@
+//! Deterministic Sans-IO migration planner with SHA-256 checksum tamper detection and DDL.
+
+import std.hash as hash
+
+/// A single versioned migration with forward and rollback SQL.
+pub struct Migration {
+	pub version: I64
+	pub name: String
+	pub upSql: String
+	pub downSql: String
+}
+
+def Migration {
+	/// Creates a migration record.
+	pub fun New(version: I64, name: String, upSql: String, downSql: String) -> Migration {
+		Migration{
+			version: version
+			name: name
+			upSql: upSql
+			downSql: downSql
+		}
+	}
+
+	/// Returns the SHA-256 hex checksum of this migration.
+	pub fun Checksum(self) -> String {
+		Checksum(self)
+	}
+}
+
+/// An already-applied migration recorded in `schema_migrations`.
+pub struct AppliedMigration {
+	pub version: I64
+	pub name: String
+	pub checksum: String
+}
+
+def AppliedMigration: Eq {
+	pub fun Eq(self, other: AppliedMigration) -> Bool {
+		self.version == other.version
+	}
+}
+
+def AppliedMigration: Ord {
+	pub fun Cmp(self, other: AppliedMigration) -> Ordering {
+		if self.version < other.version { return .Less }
+		if self.version > other.version { return .Greater }
+		.Equal
+	}
+}
+
+def AppliedMigration {
+	/// Creates an applied migration entry from explicit fields.
+	pub fun New(version: I64, name: String, checksum: String) -> AppliedMigration {
+		AppliedMigration{ version: version; name: name; checksum: checksum }
+	}
+
+	/// Creates an applied migration entry with the checksum computed from `migration`.
+	pub fun For(migration: Migration) -> AppliedMigration {
+		AppliedMigration{
+			version: migration.version
+			name: migration.name
+			checksum: Checksum(migration)
+		}
+	}
+}
+
+/// Computes the canonical SHA-256 hex checksum for `migration`.
+///
+/// The checksum covers version, name, upSql, and downSql with explicit separators, so any
+/// tampering with an applied migration is detected by `PlanUp` / `PlanDown`.
+pub fun Checksum(migration: Migration) -> String {
+	let sb = StringBuilder.WithCapacity(migration.name.Len() + migration.upSql.Len() + migration.downSql.Len() + 32)
+	sb.Append("sql-builder:migration:v1|")
+	sb.AppendI64(migration.version)
+	sb.AppendByte(b'|')
+	sb.Append(migration.name)
+	sb.AppendByte(b'|')
+	sb.Append(migration.upSql)
+	sb.AppendByte(b'|')
+	sb.Append(migration.downSql)
+	let payload = sb.Build()
+	hash.Sha256Hex(payload.Bytes())
+}
+
+fun CloneMigrations(items: List[Migration]) -> List[Migration] {
+	let out = List[Migration].WithCapacity(items.Len())
+	out.AppendSlice(items.AsSlice())
+	out
+}
+
+fun SortMigrationsAsc(items: List[Migration]) -> List[Migration] {
+	let out = CloneMigrations(items)
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j: I64 = i - 1
+		for j >= 0 {
+			if out[j].version <= cur.version { break }
+			out.Set(j + 1, out[j])
+			j -= 1
+		}
+		out.Set(j + 1, cur)
+		i += 1
+	}
+	out
+}
+
+fun CloneApplied(items: List[AppliedMigration]) -> List[AppliedMigration] {
+	let out = List[AppliedMigration].WithCapacity(items.Len())
+	out.AppendSlice(items.AsSlice())
+	out
+}
+
+fun SortAppliedByVersion(items: List[AppliedMigration], descending: Bool) -> List[AppliedMigration] {
+	let out = CloneApplied(items)
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j: I64 = i - 1
+		for j >= 0 {
+			let shouldShift = if descending { out[j].version < cur.version } else { out[j].version > cur.version }
+			if !shouldShift { break }
+			out.Set(j + 1, out[j])
+			j -= 1
+		}
+		out.Set(j + 1, cur)
+		i += 1
+	}
+	out
+}
+
+fun ValidateMigrationList(migrations: List[Migration]) -> List[Migration] ! SqlBuilderError {
+	let sorted = SortMigrationsAsc(migrations)
+	var i: I64 = 1
+	for i < sorted.Len() {
+		if sorted[i].version == sorted[i - 1].version {
+			return .Err(SqlBuilderError.DuplicateMigration("sql-builder: duplicate migration version " + sorted[i].version.ToString()))
+		}
+		i += 1
+	}
+	.Ok(sorted)
+}
+
+fun FindMigration(sorted: List[Migration], version: I64) -> ?Migration {
+	var lo: I64 = 0
+	var hi: I64 = sorted.Len() - 1
+	for lo <= hi {
+		let mid = lo + (hi - lo) / 2
+		let v = sorted[mid].version
+		if v == version { return .Some(sorted[mid]) }
+		if v < version {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	.None
+}
+
+fun ValidateApplied(sortedMigrations: List[Migration], applied: List[AppliedMigration]) -> Unit ! SqlBuilderError {
+	let seen: Set[I64] = []
+	for a in applied {
+		if seen.Has(a.version) {
+			return .Err(SqlBuilderError.DuplicateMigration("sql-builder: duplicate applied migration version " + a.version.ToString()))
+		}
+		seen.Add(a.version)
+		match FindMigration(sortedMigrations, a.version) {
+			.None => {
+				return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: applied migration version " + a.version.ToString() + " not found in migration set"))
+			}
+			.Some(m) => {
+				let expected = Checksum(m)
+				if expected != a.checksum {
+					return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: checksum mismatch for migration version " + a.version.ToString()))
+				}
+				if a.name != m.name {
+					return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: name mismatch for migration version " + a.version.ToString()))
+				}
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Builds the deterministic pending-upgrade plan: migrations sorted ascending by version,
+/// excluding already-applied versions, after validating duplicates and checksums.
+pub fun PlanUp(migrations: List[Migration], applied: List[AppliedMigration]) -> List[Migration] ! SqlBuilderError {
+	let sorted = try ValidateMigrationList(migrations)
+	try ValidateApplied(sorted, applied)
+	let appliedSet: Set[I64] = []
+	for a in applied {
+		appliedSet.Add(a.version)
+	}
+	let pending = List[Migration].WithCapacity(sorted.Len())
+	for m in sorted {
+		if !appliedSet.Has(m.version) {
+			pending.Push(m)
+		}
+	}
+	.Ok(pending)
+}
+
+/// Alias of `PlanUp` for callers that prefer an explicit planner name.
+pub fun MigrationPlan(migrations: List[Migration], applied: List[AppliedMigration]) -> List[Migration] ! SqlBuilderError {
+	PlanUp(migrations, applied)
+}
+
+/// Builds the deterministic rollback plan: the most recently applied migrations in descending
+/// version order, up to `steps`, after validating duplicates and checksums.
+pub fun PlanDown(migrations: List[Migration], applied: List[AppliedMigration], steps: I64) -> List[Migration] ! SqlBuilderError {
+	if steps < 0 {
+		return .Err(SqlBuilderError.LimitExceeded("sql-builder: rollback steps must be non-negative"))
+	}
+	let sorted = try ValidateMigrationList(migrations)
+	try ValidateApplied(sorted, applied)
+	if steps == 0 {
+		let empty: List[Migration] = []
+		return .Ok(empty)
+	}
+	let descApplied = SortAppliedByVersion(applied, true)
+	let take = if steps < descApplied.Len() { steps } else { descApplied.Len() }
+	let out = List[Migration].WithCapacity(take)
+	var i: I64 = 0
+	for i < take {
+		let a = descApplied[i]
+		match FindMigration(sorted, a.version) {
+			.Some(m) => out.Push(m)
+			.None => {
+				return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: applied migration version " + a.version.ToString() + " not found in migration set"))
+			}
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Returns the dialect-specific `schema_migrations` DDL used by the migration planner.
+pub fun MigrationsTableDdl(dialect: Dialect) -> String {
+	match dialect {
+		.Postgres => """
+			CREATE TABLE IF NOT EXISTS "schema_migrations" (
+				"version" BIGINT PRIMARY KEY,
+				"name" TEXT NOT NULL,
+				"checksum" TEXT NOT NULL
+			)
+			"""
+		.Mysql => """
+			CREATE TABLE IF NOT EXISTS `schema_migrations` (
+				`version` BIGINT NOT NULL PRIMARY KEY,
+				`name` VARCHAR(255) NOT NULL,
+				`checksum` CHAR(64) NOT NULL
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+			"""
+		.Sqlite => """
+			CREATE TABLE IF NOT EXISTS "schema_migrations" (
+				"version" INTEGER PRIMARY KEY,
+				"name" TEXT NOT NULL,
+				"checksum" TEXT NOT NULL
+			)
+			"""
+	}
+}

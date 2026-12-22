@@ -1,0 +1,627 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun RepeatText(chunk: String, count: I64) -> String {
+	let sb = StringBuilder.WithCapacity(chunk.Len() * count)
+	var i: I64 = 0
+	for i < count {
+		sb.Append(chunk)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun CountByte(sql: String, target: U8) -> I64 {
+	let bytes = sql.Bytes()
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < bytes.Len() {
+		if bytes[i] == target {
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
+fun PlaceholderCount(sql: String, dialect: Dialect) -> I64 {
+	let target = match dialect {
+		.Postgres => b'$'
+		_ => b'?'
+	}
+	CountByte(sql, target)
+}
+
+fun ParamsContainText(params: List[SqlParam], needle: String) -> Bool {
+	for p in params {
+		match p {
+			.Text(s) => {
+				if s == needle { return true }
+			}
+			_ => {}
+		}
+	}
+	false
+}
+
+fun ExpectInvalidIdentifier(t: ^testing.Test, dialect: Dialect, name: String) {
+	let err = t.AssertErr(QuoteIdent(dialect, name))
+	t.Equal(err.kind.ToString(), "invalid identifier")
+}
+
+fun MakeEqConditions(n: I64) -> List[Cond] {
+	let out = List[Cond].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(Cond.Eq("c" + i.ToString(), SqlParam.Int(i)))
+		i += 1
+	}
+	out
+}
+
+fun MakeColumnNames(n: I64) -> List[String] {
+	let out = List[String].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push("c" + i.ToString())
+		i += 1
+	}
+	out
+}
+
+fun MakeJoins(n: I64) -> SelectBuilder {
+	var b = SelectBuilder.New().From("t0")
+	var i: I64 = 0
+	for i < n {
+		let alias = "t" + (i + 1).ToString()
+		b = b.Join(.Inner, alias, alias + ".id", "t0.id")
+		i += 1
+	}
+	b
+}
+
+fun NestSubquery(depth: I64) -> SelectBuilder {
+	if depth == 0 { return SelectBuilder.New().From("t0").Column("id") }
+	let inner = NestSubquery(depth - 1)
+	SelectBuilder.New().From("t").Column("id").Where(Cond.InSubquery("id", inner))
+}
+
+@Test
+fun TestDialectPlaceholdersAndIdentifierQuoting(t: ^testing.Test) {
+	t.Equal(Placeholder(.Postgres, 1), "$1")
+	t.Equal(Placeholder(.Postgres, 12), "$12")
+	t.Equal(Placeholder(.Mysql, 1), "?")
+	t.Equal(Placeholder(.Mysql, 99), "?")
+	t.Equal(Placeholder(.Sqlite, 3), "?")
+	t.Equal(Dialect.Postgres.Name(), "postgres")
+	t.Equal(Dialect.Mysql.Name(), "mysql")
+	t.Equal(Dialect.Sqlite.Name(), "sqlite")
+	t.Equal(Dialect.Mysql.ToString(), "mysql")
+
+	t.Equal(t.AssertOk(QuoteIdent(.Postgres, "users")), "\"users\"")
+	t.Equal(t.AssertOk(QuoteIdent(.Postgres, "users.id")), "\"users\".\"id\"")
+	t.Equal(t.AssertOk(QuoteIdent(.Sqlite, "users.id")), "\"users\".\"id\"")
+	t.Equal(t.AssertOk(QuoteIdent(.Mysql, "users")), "`users`")
+	t.Equal(t.AssertOk(QuoteIdent(.Mysql, "users.id")), "`users`.`id`")
+	// Embedded quote characters are doubled per SQL standard.
+	t.Equal(t.AssertOk(QuoteIdent(.Postgres, "a\"b")), "\"a\"\"b\"")
+	t.Equal(t.AssertOk(QuoteIdent(.Sqlite, "a\"b.c\"d")), "\"a\"\"b\".\"c\"\"d\"")
+	t.Equal(t.AssertOk(QuoteIdent(.Mysql, "a`b")), "`a``b`")
+	// Exact 128-byte boundary is accepted.
+	let maxIdent = RepeatText("a", 128)
+	t.Equal(t.AssertOk(QuoteIdent(.Postgres, maxIdent)), "\"" + maxIdent + "\"")
+	// >128 bytes, control characters, NUL, semicolons, empty/more segments rejected.
+	ExpectInvalidIdentifier(t, .Postgres, "")
+	ExpectInvalidIdentifier(t, .Postgres, "a\0b")
+	ExpectInvalidIdentifier(t, .Postgres, "a\nb")
+	ExpectInvalidIdentifier(t, .Postgres, "a\rb")
+	ExpectInvalidIdentifier(t, .Postgres, "a\tb")
+	ExpectInvalidIdentifier(t, .Postgres, "a;b")
+	ExpectInvalidIdentifier(t, .Postgres, "a..b")
+	ExpectInvalidIdentifier(t, .Postgres, ".a")
+	ExpectInvalidIdentifier(t, .Postgres, "a.")
+	ExpectInvalidIdentifier(t, .Postgres, "a.b.c")
+	ExpectInvalidIdentifier(t, .Postgres, RepeatText("a", 129))
+	ExpectInvalidIdentifier(t, .Mysql, "users`;DROP")
+}
+
+@Test
+fun TestSqlParamVariantsAndHelpers(t: ^testing.Test) {
+	let rawBytes: List[U8] = [0 as U8, 1 as U8, 255 as U8]
+	let pNull = SqlParam.OfNull()
+	let pNullVariant = SqlParam.Null
+	t.Assert(pNull.IsNull())
+	t.Assert(pNullVariant.IsNull())
+	t.Assert(!SqlParam.OfBool(true).IsNull())
+	let pInt = SqlParam.OfInt(-42)
+	let pStr = SqlParam.OfStr("hello")
+	let pText = SqlParam.OfText("hello")
+	let pFloat = SqlParam.OfFloat(3.25)
+	let pBool = SqlParam.OfBool(false)
+	let pBytes = SqlParam.OfBytes(rawBytes)
+	match pInt {
+		.Int(v) => t.Equal(v, -42)
+		_ => t.Fail("expected Int param")
+	}
+	match pStr {
+		.Text(s) => t.Equal(s, "hello")
+		_ => t.Fail("expected Text param")
+	}
+	match pText {
+		.Text(s) => t.Equal(s, "hello")
+		_ => t.Fail("expected Text param from OfText")
+	}
+	match pFloat {
+		.Float(v) => t.Equal(v, 3.25)
+		_ => t.Fail("expected Float param")
+	}
+	match pBool {
+		.Bool(v) => t.Equal(v, false)
+		_ => t.Fail("expected Bool param")
+	}
+	match pBytes {
+		.Bytes(bs) => t.Equal(bs.Len(), 3)
+		_ => t.Fail("expected Bytes param")
+	}
+	// Explicit enum constructions map 1:1 to PgValue/MysqlValue/sqlite.Value.
+	let direct: List[SqlParam] = [SqlParam.Null, SqlParam.Bool(true), SqlParam.Int(7), SqlParam.Float(1.5), SqlParam.Text("t"), SqlParam.Bytes(rawBytes)]
+	t.Equal(direct.Len(), 6)
+}
+
+@Test
+fun TestSelectBuilderThreeDialectsExactSql(t: ^testing.Test) {
+	let roles: List[SqlParam] = [SqlParam.Text("admin"), SqlParam.Text("editor")]
+	let whereOr = Cond.Or([Cond.Eq("users.country", SqlParam.Text("US")), Cond.Gt("users.age", SqlParam.Int(30))])
+	let groupCols: List[String] = ["users.id", "users.name", "orders.total"]
+	let q = SelectBuilder.New().From("users").Columns(["users.id", "users.name", "orders.total"]).Distinct().Join(.Left, "orders", "orders.user_id", "users.id").WhereEq("users.active", SqlParam.Bool(true)).WhereIn("users.role", roles).Where(whereOr).GroupBy(groupCols).Having(Cond.Gt("orders.total", SqlParam.Int(100))).OrderBy(OrderBy.Desc("orders.total")).Limit(10).Offset(20)
+
+	let pg = t.AssertOk(q.Build(.Postgres))
+	let pgExpected = "SELECT DISTINCT \"users\".\"id\", \"users\".\"name\", \"orders\".\"total\" FROM \"users\" LEFT JOIN \"orders\" ON \"orders\".\"user_id\" = \"users\".\"id\" WHERE \"users\".\"active\" = $1 AND \"users\".\"role\" IN ($2, $3) AND (\"users\".\"country\" = $4 OR \"users\".\"age\" > $5) GROUP BY \"users\".\"id\", \"users\".\"name\", \"orders\".\"total\" HAVING \"orders\".\"total\" > $6 ORDER BY \"orders\".\"total\" DESC LIMIT 10 OFFSET 20"
+	t.Equal(pg.sql, pgExpected)
+	t.Equal(pg.params.Len(), 6)
+	t.Equal(PlaceholderCount(pg.sql, .Postgres), 6)
+
+	let my = t.AssertOk(q.Build(.Mysql))
+	let myExpected = "SELECT DISTINCT `users`.`id`, `users`.`name`, `orders`.`total` FROM `users` LEFT JOIN `orders` ON `orders`.`user_id` = `users`.`id` WHERE `users`.`active` = ? AND `users`.`role` IN (?, ?) AND (`users`.`country` = ? OR `users`.`age` > ?) GROUP BY `users`.`id`, `users`.`name`, `orders`.`total` HAVING `orders`.`total` > ? ORDER BY `orders`.`total` DESC LIMIT 10 OFFSET 20"
+	t.Equal(my.sql, myExpected)
+	t.Equal(my.params.Len(), 6)
+	t.Equal(PlaceholderCount(my.sql, .Mysql), 6)
+
+	let sq = t.AssertOk(q.Build(.Sqlite))
+	let sqExpected = "SELECT DISTINCT \"users\".\"id\", \"users\".\"name\", \"orders\".\"total\" FROM \"users\" LEFT JOIN \"orders\" ON \"orders\".\"user_id\" = \"users\".\"id\" WHERE \"users\".\"active\" = ? AND \"users\".\"role\" IN (?, ?) AND (\"users\".\"country\" = ? OR \"users\".\"age\" > ?) GROUP BY \"users\".\"id\", \"users\".\"name\", \"orders\".\"total\" HAVING \"orders\".\"total\" > ? ORDER BY \"orders\".\"total\" DESC LIMIT 10 OFFSET 20"
+	t.Equal(sq.sql, sqExpected)
+	t.Equal(sq.params.Len(), 6)
+	t.Equal(PlaceholderCount(sq.sql, .Sqlite), 6)
+
+	// Value order is preserved exactly as placeholders appear in SQL.
+	match pg.params[0] {
+		.Bool(v) => t.Equal(v, true)
+		_ => t.Fail("expected param 0 Bool")
+	}
+	match pg.params[1] {
+		.Text(s) => t.Equal(s, "admin")
+		_ => t.Fail("expected param 1 Text")
+	}
+	match pg.params[2] {
+		.Text(s) => t.Equal(s, "editor")
+		_ => t.Fail("expected param 2 Text")
+	}
+	match pg.params[5] {
+		.Int(v) => t.Equal(v, 100)
+		_ => t.Fail("expected param 5 Int")
+	}
+
+	// Additional SELECT clauses: ForUpdate, wildcard columns, ASC ordering, Right/Full/Cross joins.
+	let upd = t.AssertOk(SelectBuilder.New().From("users").WhereEqInt("id", 1).ForUpdate().Build(.Postgres))
+	t.Equal(upd.sql, "SELECT * FROM \"users\" WHERE \"id\" = $1 FOR UPDATE")
+	let cols = t.AssertOk(SelectBuilder.New().From("users").Columns(["*", "users.*"]).OrderByAsc("id").Join(.Cross, "roles", "", "").Build(.Sqlite))
+	t.Equal(cols.sql, "SELECT *, \"users\".* FROM \"users\" CROSS JOIN \"roles\" ORDER BY \"id\" ASC")
+	let joins = t.AssertOk(SelectBuilder.New().From("a").Join(.Right, "b", "b.a_id", "a.id").Join(.Full, "c", "c.a_id", "a.id").Build(.Mysql))
+	t.Equal(joins.sql, "SELECT * FROM `a` RIGHT JOIN `b` ON `b`.`a_id` = `a`.`id` FULL OUTER JOIN `c` ON `c`.`a_id` = `a`.`id`")
+}
+
+@Test
+fun TestEmptyInAndConditionVariants(t: ^testing.Test) {
+	let emptyParams: List[SqlParam] = []
+	let inEmpty = t.AssertOk(SelectBuilder.New().From("users").WhereIn("id", emptyParams).Build(.Postgres))
+	t.Equal(inEmpty.sql, "SELECT * FROM \"users\" WHERE 1 = 0")
+	t.Equal(inEmpty.params.Len(), 0)
+
+	let notInEmpty = t.AssertOk(SelectBuilder.New().From("users").WhereNotIn("id", emptyParams).Build(.Mysql))
+	t.Equal(notInEmpty.sql, "SELECT * FROM `users` WHERE 1 = 1")
+	t.Equal(notInEmpty.params.Len(), 0)
+
+	let andEmpty = t.AssertOk(SelectBuilder.New().From("users").Where(Cond.And([])).Build(.Sqlite))
+	t.Equal(andEmpty.sql, "SELECT * FROM \"users\" WHERE 1 = 1")
+	let orEmpty = t.AssertOk(SelectBuilder.New().From("users").Where(Cond.Or([])).Build(.Sqlite))
+	t.Equal(orEmpty.sql, "SELECT * FROM \"users\" WHERE 1 = 0")
+
+	let complex = t.AssertOk(SelectBuilder.New().From("users").Where(Cond.Ne("status", SqlParam.Text("deleted"))).Where(Cond.Lt("age", SqlParam.Int(65))).Where(Cond.Lte("score", SqlParam.Float(99.5))).Where(Cond.Gte("level", SqlParam.Int(2))).Where(Cond.Like("name", SqlParam.Text("A%"))).Where(Cond.IsNull("deleted_at")).Where(Cond.IsNotNull("email")).Where(Cond.Between("created_at", SqlParam.Int(1000), SqlParam.Int(2000))).Where(Cond.Not(Cond.Eq("banned", SqlParam.Bool(true)))).Build(.Postgres))
+	let expected = "SELECT * FROM \"users\" WHERE \"status\" <> $1 AND \"age\" < $2 AND \"score\" <= $3 AND \"level\" >= $4 AND \"name\" LIKE $5 AND \"deleted_at\" IS NULL AND \"email\" IS NOT NULL AND \"created_at\" BETWEEN $6 AND $7 AND NOT (\"banned\" = $8)"
+	t.Equal(complex.sql, expected)
+	t.Equal(complex.params.Len(), 8)
+	t.Equal(PlaceholderCount(complex.sql, .Postgres), 8)
+
+	// RawUnsafe is explicit, verbatim, and still appends its bound params to budgets.
+	let rawCond = Expr.RawUnsafe("age > ?", [SqlParam.Int(18)])
+	let rawBuilt = t.AssertOk(SelectBuilder.New().From("users").Where(rawCond).Build(.Mysql))
+	t.Equal(rawBuilt.sql, "SELECT * FROM `users` WHERE age > ?")
+	t.Equal(rawBuilt.params.Len(), 1)
+	t.Equal(PlaceholderCount(rawBuilt.sql, .Mysql), 1)
+
+	// Nested subquery shares placeholder numbering and params with the outer query.
+	let sub = SelectBuilder.New().From("orders").Column("user_id").WhereEq("orders.total", SqlParam.Int(10))
+	let withSub = t.AssertOk(SelectBuilder.New().From("users").WhereEq("active", SqlParam.Bool(true)).Where(Cond.InSubquery("id", sub)).Build(.Postgres))
+	t.Equal(withSub.sql, "SELECT * FROM \"users\" WHERE \"active\" = $1 AND \"id\" IN (SELECT \"user_id\" FROM \"orders\" WHERE \"orders\".\"total\" = $2)")
+	t.Equal(withSub.params.Len(), 2)
+	let existsSub = t.AssertOk(SelectBuilder.New().From("users").Where(Cond.Exists(sub)).Build(.Sqlite))
+	t.Equal(existsSub.sql, "SELECT * FROM \"users\" WHERE EXISTS (SELECT \"user_id\" FROM \"orders\" WHERE \"orders\".\"total\" = ?)")
+	let scalSub = t.AssertOk(SelectBuilder.New().From("users").Where(Cond.Subquery(sub)).Build(.Sqlite))
+	t.Equal(scalSub.sql, "SELECT * FROM \"users\" WHERE (SELECT \"user_id\" FROM \"orders\" WHERE \"orders\".\"total\" = ?)")
+}
+
+@Test
+fun TestInsertUpdateDeleteBuilders(t: ^testing.Test) {
+	let rows: List[List[SqlParam]] = [[SqlParam.Text("Alice"), SqlParam.Int(30)], [SqlParam.Text("Bob"), SqlParam.Int(25)]]
+	let ins = InsertBuilder.New().Table("users").Columns(["name", "age"]).Values(rows).OnConflictDoNothing().Returning(["id"])
+
+	let pgIns = t.AssertOk(ins.Build(.Postgres))
+	t.Equal(pgIns.sql, "INSERT INTO \"users\" (\"name\", \"age\") VALUES ($1, $2), ($3, $4) ON CONFLICT DO NOTHING RETURNING \"id\"")
+	t.Equal(pgIns.params.Len(), 4)
+	t.Equal(PlaceholderCount(pgIns.sql, .Postgres), 4)
+
+	let myIns = t.AssertOk(ins.Build(.Mysql))
+	t.Equal(myIns.sql, "INSERT IGNORE INTO `users` (`name`, `age`) VALUES (?, ?), (?, ?) RETURNING `id`")
+	t.Equal(myIns.params.Len(), 4)
+
+	let sqIns = t.AssertOk(ins.Build(.Sqlite))
+	t.Equal(sqIns.sql, "INSERT INTO \"users\" (\"name\", \"age\") VALUES (?, ?), (?, ?) ON CONFLICT DO NOTHING RETURNING \"id\"")
+
+	// Single Value() append and columnless INSERT.
+	let oneRow = t.AssertOk(InsertBuilder.New().Into("logs").Value(rows[0]).Build(.Postgres))
+	t.Equal(oneRow.sql, "INSERT INTO \"logs\" VALUES ($1, $2)")
+	let noRows = t.AssertErr(InsertBuilder.New().Table("logs").Build(.Postgres))
+	t.Equal(noRows.kind.ToString(), "empty set")
+	let badWidth = t.AssertErr(InsertBuilder.New().Table("logs").Columns(["a", "b"]).Value([SqlParam.Int(1)]).Build(.Postgres))
+	t.Equal(badWidth.kind.ToString(), "empty set")
+	let noTable = t.AssertErr(InsertBuilder.New().Value([SqlParam.Int(1)]).Build(.Postgres))
+	t.Equal(noTable.kind.ToString(), "empty query")
+
+	// UPDATE requires WHERE by default.
+	let unsafeUpdate = t.AssertErr(UpdateBuilder.New().Table("users").Set("active", SqlParam.Bool(false)).Build(.Postgres))
+	t.Equal(unsafeUpdate.kind.ToString(), "unsafe update without where")
+	let fullAllowed = t.AssertOk(UpdateBuilder.New().Table("users").Set("active", SqlParam.Bool(false)).AllowFullTable().Build(.Postgres))
+	t.Equal(fullAllowed.sql, "UPDATE \"users\" SET \"active\" = $1")
+	let unsafeMethod = t.AssertOk(UpdateBuilder.New().Table("users").Set("active", SqlParam.Bool(false)).UnsafeUpdateWithoutWhere().Build(.Mysql))
+	t.Equal(unsafeMethod.sql, "UPDATE `users` SET `active` = ?")
+
+	let upd = t.AssertOk(UpdateBuilder.New().Table("users").Set("name", SqlParam.Text("Carol")).SetNull("deleted_at").WhereEq("id", SqlParam.Int(42)).Returning(["id"]).Build(.Postgres))
+	t.Equal(upd.sql, "UPDATE \"users\" SET \"name\" = $1, \"deleted_at\" = $2 WHERE \"id\" = $3 RETURNING \"id\"")
+	t.Equal(upd.params.Len(), 3)
+	t.Equal(PlaceholderCount(upd.sql, .Postgres), 3)
+
+	let noSets = t.AssertErr(UpdateBuilder.New().Table("users").WhereEqInt("id", 1).Build(.Postgres))
+	t.Equal(noSets.kind.ToString(), "empty set")
+	let noUpdTable = t.AssertErr(UpdateBuilder.New().Set("a", SqlParam.Int(1)).WhereEqInt("id", 1).Build(.Postgres))
+	t.Equal(noUpdTable.kind.ToString(), "empty query")
+
+	// DELETE also requires WHERE by default and uses the same audit guard kind.
+	let unsafeDel = t.AssertErr(DeleteBuilder.New().Table("users").Build(.Postgres))
+	t.Equal(unsafeDel.kind.ToString(), "unsafe update without where")
+	let deleteAll = t.AssertOk(DeleteBuilder.New().From("users").AllowFullTable().Build(.Sqlite))
+	t.Equal(deleteAll.sql, "DELETE FROM \"users\"")
+	let deleteAll2 = t.AssertOk(DeleteBuilder.New().Table("users").UnsafeDeleteWithoutWhere().Build(.Mysql))
+	t.Equal(deleteAll2.sql, "DELETE FROM `users`")
+	let del = t.AssertOk(DeleteBuilder.New().Table("users").WhereEq("id", SqlParam.Int(7)).Returning(["id"]).Build(.Mysql))
+	t.Equal(del.sql, "DELETE FROM `users` WHERE `id` = ? RETURNING `id`")
+	t.Equal(del.params.Len(), 1)
+	let noDelTable = t.AssertErr(DeleteBuilder.New().WhereEqInt("id", 1).Build(.Postgres))
+	t.Equal(noDelTable.kind.ToString(), "empty query")
+}
+
+@Test
+fun TestAdversarialInjectionAndIdentifiers(t: ^testing.Test) {
+	let evil = "' OR '1'='1'; DROP TABLE users;--"
+	let evilBytes = "' OR '1'='1'; DROP TABLE users;--"
+	t.Equal(evil, evilBytes)
+
+	let sel = t.AssertOk(SelectBuilder.New().From("users").WhereEq("name", SqlParam.Text(evil)).WhereIn("name", [SqlParam.Text(evil), SqlParam.Text(evil)]).Where(Cond.Like("name", SqlParam.Text(evil))).Where(Cond.Or([Cond.Eq("name", SqlParam.Text(evil)), Cond.Eq("name", SqlParam.Text(evil))])).Build(.Postgres))
+	t.Assert(!sel.sql.Contains(evil), "injected value must never appear in SQL")
+	t.Assert(!sel.sql.Contains("DROP TABLE"), "SQL must not contain injected DROP TABLE")
+	t.Assert(!sel.sql.Contains("OR '1'='1'"), "SQL must not contain injected boolean payload")
+	t.Assert(sel.sql.Contains("$1") && sel.sql.Contains("$6"), "all values must use placeholders")
+	t.Equal(sel.params.Len(), 6)
+	t.Equal(PlaceholderCount(sel.sql, .Postgres), 6)
+	t.Assert(ParamsContainText(sel.params, evil), "injection payload must be preserved only in params")
+
+	let ins = t.AssertOk(InsertBuilder.New().Table("users").Columns(["name"]).Value([SqlParam.Text(evil)]).Build(.Mysql))
+	t.Assert(!ins.sql.Contains(evil) && !ins.sql.Contains("DROP TABLE"))
+	t.Assert(ParamsContainText(ins.params, evil))
+
+	let upd = t.AssertOk(UpdateBuilder.New().Table("users").Set("name", SqlParam.Text(evil)).WhereEq("id", SqlParam.Int(1)).Build(.Sqlite))
+	t.Assert(!upd.sql.Contains(evil) && !upd.sql.Contains("DROP TABLE"))
+	t.Assert(ParamsContainText(upd.params, evil))
+
+	let del = t.AssertOk(DeleteBuilder.New().Table("users").WhereEq("name", SqlParam.Text(evil)).Build(.Postgres))
+	t.Assert(!del.sql.Contains(evil) && !del.sql.Contains("DROP TABLE"))
+	t.Assert(ParamsContainText(del.params, evil))
+
+	// Identifier injection attempts are rejected.
+	ExpectInvalidIdentifier(t, .Postgres, "users\"; DROP TABLE users;--")
+	ExpectInvalidIdentifier(t, .Postgres, "id\0")
+	ExpectInvalidIdentifier(t, .Postgres, "id;DROP")
+	ExpectInvalidIdentifier(t, .Mysql, "a..b")
+	ExpectInvalidIdentifier(t, .Sqlite, "a.b.c")
+	let badIdentBuild = t.AssertErr(SelectBuilder.New().From("users;DROP").Build(.Postgres))
+	t.Equal(badIdentBuild.kind.ToString(), "invalid identifier")
+	let badColumnBuild = t.AssertErr(SelectBuilder.New().From("users").Column("bad\ncol").Build(.Postgres))
+	t.Equal(badColumnBuild.kind.ToString(), "invalid identifier")
+
+	// Control/NUL characters in values are safely bound, never emitted into SQL.
+	let weird = "a\0b\nc;d"
+	let weirdBuilt = t.AssertOk(SelectBuilder.New().From("users").WhereEq("v", SqlParam.Text(weird)).Build(.Sqlite))
+	t.Assert(!weirdBuilt.sql.Contains(weird))
+	t.Assert(!weirdBuilt.sql.Contains(";d"))
+	t.Assert(ParamsContainText(weirdBuilt.params, weird))
+}
+
+@Test
+fun TestLimitsAdjacentThresholds(t: ^testing.Test) {
+	let defaults = SqlLimits.Default()
+	t.Equal(defaults.maxParams, 4096)
+	t.Equal(defaults.maxColumns, 256)
+	t.Equal(defaults.maxJoins, 32)
+	t.Equal(defaults.maxSubqueryDepth, 16)
+	t.Equal(defaults.maxSqlBytes, 262144)
+
+	// maxParams: 4096 passes, 4097 fails with LimitExceeded.
+	let okParams = t.AssertOk(SelectBuilder.New().From("t").Where(Cond.And(MakeEqConditions(4096))).Build(.Postgres))
+	t.Equal(okParams.params.Len(), 4096)
+	t.Equal(PlaceholderCount(okParams.sql, .Postgres), 4096)
+	let tooManyParams = t.AssertErr(SelectBuilder.New().From("t").Where(Cond.And(MakeEqConditions(4097))).Build(.Postgres))
+	t.Equal(tooManyParams.kind.ToString(), "limit exceeded")
+
+	// Custom small maxParams adjacent test through normal Eq path.
+	let smallParams = SqlLimits{ maxParams: 3 }
+	let three = t.AssertOk(SelectBuilder.New().From("t").Where(Cond.And(MakeEqConditions(3))).BuildWith(.Mysql, smallParams))
+	t.Equal(three.params.Len(), 3)
+	let four = t.AssertErr(SelectBuilder.New().From("t").Where(Cond.And(MakeEqConditions(4))).BuildWith(.Mysql, smallParams))
+	t.Equal(four.kind.ToString(), "limit exceeded")
+
+	// maxColumns: 256 passes, 257 fails.
+	let maxCols = t.AssertOk(SelectBuilder.New().From("t").Columns(MakeColumnNames(256)).Build(.Postgres))
+	t.Equal(maxCols.params.Len(), 0)
+	let tooManyCols = t.AssertErr(SelectBuilder.New().From("t").Columns(MakeColumnNames(257)).Build(.Postgres))
+	t.Equal(tooManyCols.kind.ToString(), "limit exceeded")
+
+	// maxJoins: 32 passes, 33 fails.
+	let maxJoins = t.AssertOk(MakeJoins(32).Build(.Sqlite))
+	t.Assert(maxJoins.sql.Contains("INNER JOIN"))
+	let tooManyJoins = t.AssertErr(MakeJoins(33).Build(.Sqlite))
+	t.Equal(tooManyJoins.kind.ToString(), "limit exceeded")
+
+	// maxSubqueryDepth: depth 16 passes, depth 17 fails.
+	let depth16 = t.AssertOk(NestSubquery(16).Build(.Postgres))
+	t.Equal(PlaceholderCount(depth16.sql, .Postgres), 0)
+	let depth17 = t.AssertErr(NestSubquery(17).Build(.Postgres))
+	t.Equal(depth17.kind.ToString(), "limit exceeded")
+
+	// maxSqlBytes exact boundary: len passes, len - 1 fails.
+	let template = SelectBuilder.New().From("users").Columns(["id", "name"]).WhereEqInt("id", 1)
+	let baseSql = t.AssertOk(template.Build(.Postgres)).sql
+	let exactLimits = SqlLimits{ maxSqlBytes: baseSql.Len() }
+	let exactOk = t.AssertOk(template.BuildWith(.Postgres, exactLimits))
+	t.Equal(exactOk.sql.Len(), baseSql.Len())
+	let tightLimits = SqlLimits{ maxSqlBytes: baseSql.Len() - 1 }
+	let exactFail = t.AssertErr(template.BuildWith(.Postgres, tightLimits))
+	t.Equal(exactFail.kind.ToString(), "limit exceeded")
+
+	// RawUnsafe fragment obeys maxSqlBytes early.
+	let rawLimits = SqlLimits{ maxSqlBytes: 32 }
+	let rawFail = t.AssertErr(SelectBuilder.New().From("t").Where(Expr.RawUnsafe(RepeatText("x", 64), [])).BuildWith(.Sqlite, rawLimits))
+	t.Equal(rawFail.kind.ToString(), "limit exceeded")
+
+	// Empty SELECT/INSERT/UPDATE/DELETE table and negative limit behavior.
+	let emptySelect = t.AssertErr(SelectBuilder.New().Build(.Postgres))
+	t.Equal(emptySelect.kind.ToString(), "empty query")
+	let negLimit = t.AssertErr(SelectBuilder.New().From("t").Limit(-1).Build(.Postgres))
+	t.Equal(negLimit.kind.ToString(), "limit exceeded")
+	let negOffset = t.AssertErr(SelectBuilder.New().From("t").Offset(-1).Build(.Postgres))
+	t.Equal(negOffset.kind.ToString(), "limit exceeded")
+}
+
+@Test
+fun TestMigrationPlannerChecksumDuplicatesAndDdl(t: ^testing.Test) {
+	let m1 = Migration.New(1, "create_users", "CREATE TABLE users (id INTEGER PRIMARY KEY)", "DROP TABLE users")
+	t.Equal(Checksum(m1), "6dff3c8bf8a345d79f65dfc541a741bbbe70a1cb6909b9647589d60b612f2635")
+	t.Equal(m1.Checksum(), Checksum(m1))
+	t.Equal(Checksum(m1).Len(), 64)
+	let m2 = Migration.New(2, "add_email", "ALTER TABLE users ADD COLUMN email TEXT", "ALTER TABLE users DROP COLUMN email")
+	let m3 = Migration.New(3, "add_index", "CREATE INDEX idx_users_email ON users (email)", "DROP INDEX idx_users_email")
+	t.Assert(Checksum(m1) != Checksum(m2))
+
+	// Deterministic ascending plan regardless of input order.
+	let unsorted: List[Migration] = [m3, m1, m2]
+	let allPending = t.AssertOk(PlanUp(unsorted, []))
+	t.Equal(allPending.Len(), 3)
+	t.Equal(allPending[0].version, 1)
+	t.Equal(allPending[1].version, 2)
+	t.Equal(allPending[2].version, 3)
+	let aliasPending = t.AssertOk(MigrationPlan(unsorted, []))
+	t.Equal(aliasPending.Len(), 3)
+	t.Equal(aliasPending[1].name, "add_email")
+
+	// Applied checksum matches -> pending is filtered.
+	let applied: List[AppliedMigration] = [AppliedMigration.For(m1), AppliedMigration.For(m2)]
+	let pending = t.AssertOk(PlanUp(unsorted, applied))
+	t.Equal(pending.Len(), 1)
+	t.Equal(pending[0].version, 3)
+
+	// PlanDown returns most-recent applied migrations in descending order up to steps.
+	let applied3: List[AppliedMigration] = [AppliedMigration.For(m3), AppliedMigration.For(m1), AppliedMigration.For(m2)]
+	let down2 = t.AssertOk(PlanDown(unsorted, applied3, 2))
+	t.Equal(down2.Len(), 2)
+	t.Equal(down2[0].version, 3)
+	t.Equal(down2[1].version, 2)
+	let down0 = t.AssertOk(PlanDown(unsorted, applied3, 0))
+	t.Equal(down0.Len(), 0)
+	let downBig = t.AssertOk(PlanDown(unsorted, applied3, 99))
+	t.Equal(downBig.Len(), 3)
+	t.Equal(downBig[2].version, 1)
+	let downNeg = t.AssertErr(PlanDown(unsorted, applied3, -1))
+	t.Equal(downNeg.kind.ToString(), "limit exceeded")
+
+	// Duplicate migration versions rejected (both pending and applied).
+	let duplicated: List[Migration] = [m1, m2, Migration.New(2, "dup", "SELECT 1", "SELECT 1")]
+	let dupErr = t.AssertErr(PlanUp(duplicated, []))
+	t.Equal(dupErr.kind.ToString(), "duplicate migration")
+	let dupApplied: List[AppliedMigration] = [AppliedMigration.For(m1), AppliedMigration.For(m1)]
+	let dupAppliedErr = t.AssertErr(PlanUp([m1], dupApplied))
+	t.Equal(dupAppliedErr.kind.ToString(), "duplicate migration")
+
+	// Tampering with applied migration SQL or checksum triggers ChecksumMismatch.
+	let tamperedMigration = Migration.New(1, "create_users", "CREATE TABLE users (id INTEGER PRIMARY KEY); DROP TABLE audit", "DROP TABLE users")
+	let tamperErr = t.AssertErr(PlanUp([tamperedMigration], [AppliedMigration.For(m1)]))
+	t.Equal(tamperErr.kind.ToString(), "checksum mismatch")
+	let badChecksum = AppliedMigration.New(1, "create_users", "0000000000000000000000000000000000000000000000000000000000000000")
+	let badChecksumErr = t.AssertErr(PlanUp([m1], [badChecksum]))
+	t.Equal(badChecksumErr.kind.ToString(), "checksum mismatch")
+	let missingErr = t.AssertErr(PlanUp([m2], [AppliedMigration.For(m1)]))
+	t.Equal(missingErr.kind.ToString(), "checksum mismatch")
+	let renamed = Migration.New(1, "renamed", "CREATE TABLE users (id INTEGER PRIMARY KEY)", "DROP TABLE users")
+	let renamedErr = t.AssertErr(PlanUp([renamed], [AppliedMigration.For(m1)]))
+	t.Equal(renamedErr.kind.ToString(), "checksum mismatch")
+	let downTamperErr = t.AssertErr(PlanDown([tamperedMigration], [AppliedMigration.For(m1)], 1))
+	t.Equal(downTamperErr.kind.ToString(), "checksum mismatch")
+
+	// Three-dialect schema_migrations DDL.
+	let pgDdl = MigrationsTableDdl(.Postgres)
+	t.Assert(pgDdl.Contains("CREATE TABLE IF NOT EXISTS \"schema_migrations\""))
+	t.Assert(pgDdl.Contains("\"version\" BIGINT PRIMARY KEY"))
+	t.Assert(pgDdl.Contains("\"checksum\" TEXT NOT NULL"))
+	let myDdl = MigrationsTableDdl(.Mysql)
+	t.Assert(myDdl.Contains("CREATE TABLE IF NOT EXISTS `schema_migrations`"))
+	t.Assert(myDdl.Contains("`version` BIGINT NOT NULL PRIMARY KEY"))
+	t.Assert(myDdl.Contains("`name` VARCHAR(255) NOT NULL"))
+	t.Assert(myDdl.Contains("`checksum` CHAR(64) NOT NULL"))
+	let sqDdl = MigrationsTableDdl(.Sqlite)
+	t.Assert(sqDdl.Contains("CREATE TABLE IF NOT EXISTS \"schema_migrations\""))
+	t.Assert(sqDdl.Contains("\"version\" INTEGER PRIMARY KEY"))
+	t.Assert(pgDdl != myDdl && myDdl != sqDdl && pgDdl != sqDdl)
+}
+
+@Test
+fun TestStressBuild10kDynamicQueries(t: ^testing.Test) {
+	let evil = "' OR '1'='1'; DROP TABLE users;--"
+	let dialects: List[Dialect] = [Dialect.Postgres, Dialect.Mysql, Dialect.Sqlite]
+	let cols: List[String] = ["u.id", "u.name"]
+	let evilParams: List[SqlParam] = [SqlParam.Text(evil), SqlParam.Int(9)]
+	var i: I64 = 0
+	for i < 10000 {
+		let dialect = dialects[i % 3]
+		let nameVal = if i % 2 == 0 { evil } else { "user-" + i.ToString() }
+		let q = SelectBuilder.New().From("users").Columns(cols).Join(.Inner, "orders", "orders.user_id", "u.id").WhereEq("u.active", SqlParam.Bool(true)).WhereIn("u.role", evilParams).Where(Cond.Or([Cond.Eq("u.name", SqlParam.Text(nameVal)), Cond.Gt("u.age", SqlParam.Int(i))])).Limit(i % 100).Offset(i % 50)
+		let built = t.AssertOk(q.Build(dialect))
+		t.Equal(built.params.Len(), 5)
+		t.Equal(PlaceholderCount(built.sql, dialect), built.params.Len())
+		t.Assert(!built.sql.Contains("DROP TABLE"), "stress SQL must not contain injected DROP TABLE")
+		t.Assert(!built.sql.Contains(evil), "stress SQL must not contain injected literal")
+		t.Assert(ParamsContainText(built.params, evil), "stress injected value must stay in params")
+		i += 1
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentDialectBuildRace(t: ^testing.Test) {
+	let roles: List[SqlParam] = [SqlParam.Text("admin"), SqlParam.Text("editor")]
+	let shared = SelectBuilder.New().From("users").Columns(["users.id", "users.name"]).Join(.Left, "orders", "orders.user_id", "users.id").WhereEq("users.active", SqlParam.Bool(true)).WhereIn("users.role", roles).Where(Cond.Or([Cond.Eq("users.country", SqlParam.Text("US")), Cond.Gt("users.age", SqlParam.Int(30))])).OrderByDesc("users.id").Limit(20).Offset(5)
+	let sharedInsert = InsertBuilder.New().Table("audit").Columns(["action", "actor"]).Value([SqlParam.Text("read"), SqlParam.Text("alice")]).Value([SqlParam.Text("write"), SqlParam.Text("bob")])
+	let sharedUpdate = UpdateBuilder.New().Table("users").Set("last_seen", SqlParam.Int(123456)).WhereEq("id", SqlParam.Int(7))
+	let workers: I64 = 8
+	let iterations: I64 = 300
+	let ch = Channel[String].New(workers)
+	var w: I64 = 0
+	for w < workers {
+		let outCh = ch
+		let sel = shared
+		let ins = sharedInsert
+		let upd = sharedUpdate
+		_ = spawn {
+			var result = "ok"
+			var i: I64 = 0
+			for i < iterations && result == "ok" {
+				let pg = match sel.Build(.Postgres) {
+					.Ok(v) => v
+					.Err(e) => {
+						result = "select pg: " + e.ToString()
+						BuiltSql{ sql: ""; params: [] }
+					}
+				}
+				if result == "ok" {
+					if PlaceholderCount(pg.sql, .Postgres) != 5 || pg.params.Len() != 5 {
+						result = "pg placeholder mismatch"
+					}
+				}
+				let my = match sel.Build(.Mysql) {
+					.Ok(v) => v
+					.Err(e) => {
+						result = "select mysql: " + e.ToString()
+						BuiltSql{ sql: ""; params: [] }
+					}
+				}
+				if result == "ok" {
+					if PlaceholderCount(my.sql, .Mysql) != 5 || my.params.Len() != 5 {
+						result = "mysql placeholder mismatch"
+					}
+				}
+				let sq = match sel.Build(.Sqlite) {
+					.Ok(v) => v
+					.Err(e) => {
+						result = "select sqlite: " + e.ToString()
+						BuiltSql{ sql: ""; params: [] }
+					}
+				}
+				if result == "ok" {
+					if PlaceholderCount(sq.sql, .Sqlite) != 5 || sq.params.Len() != 5 {
+						result = "sqlite placeholder mismatch"
+					}
+				}
+				let insPg = match ins.Build(.Postgres) {
+					.Ok(v) => v
+					.Err(e) => {
+						result = "insert pg: " + e.ToString()
+						BuiltSql{ sql: ""; params: [] }
+					}
+				}
+				if result == "ok" {
+					if PlaceholderCount(insPg.sql, .Postgres) != 4 || insPg.params.Len() != 4 {
+						result = "insert pg placeholder mismatch"
+					}
+				}
+				let updMy = match upd.Build(.Mysql) {
+					.Ok(v) => v
+					.Err(e) => {
+						result = "update mysql: " + e.ToString()
+						BuiltSql{ sql: ""; params: [] }
+					}
+				}
+				if result == "ok" {
+					if PlaceholderCount(updMy.sql, .Mysql) != 2 || updMy.params.Len() != 2 {
+						result = "update mysql placeholder mismatch"
+					}
+				}
+				i += 1
+			}
+			_ = outCh <- result
+		}
+		w += 1
+	}
+	var received: I64 = 0
+	for received < workers {
+		let msg = <-ch ?? "missing"
+		t.Equal(msg, "ok")
+		received += 1
+	}
+}

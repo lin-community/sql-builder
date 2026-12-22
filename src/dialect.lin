@@ -1,0 +1,294 @@
+//! SQL dialects, identifier quoting, placeholders, parameter values, limits, and built SQL output.
+
+/// Maximum identifier length in bytes accepted by `QuoteIdent`.
+pub const MAX_IDENTIFIER_BYTES: I64 = 128
+
+/// Maximum number of dot-separated segments accepted in a qualified identifier (`table.column`).
+pub const MAX_IDENTIFIER_SEGMENTS: I64 = 2
+
+/// Supported SQL dialects aligned with the workspace `postgres`, `mysql`, and `sqlite` drivers.
+pub enum Dialect {
+	Postgres
+	Mysql
+	Sqlite
+}
+
+def Dialect: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+def Dialect {
+	/// Returns the canonical lowercase dialect name.
+	pub fun Name(self) -> String {
+		match self {
+			.Postgres => "postgres"
+			.Mysql => "mysql"
+			.Sqlite => "sqlite"
+		}
+	}
+
+	/// Returns the placeholder token for 1-based parameter `index`.
+	pub fun Placeholder(self, index: I64) -> String {
+		Placeholder(self, index)
+	}
+
+	/// Validates and quotes an identifier (or two-segment `table.column` name) for this dialect.
+	pub fun QuoteIdent(self, name: String) -> String ! SqlBuilderError {
+		QuoteIdent(self, name)
+	}
+}
+
+/// Appends the placeholder token for parameter `index` (1-based) directly into `sb`.
+fun AppendPlaceholder(sb: StringBuilder, dialect: Dialect, index: I64) {
+	match dialect {
+		.Postgres => {
+			sb.AppendByte(b'$')
+			sb.AppendI64(index)
+		}
+		.Mysql => sb.Append("?")
+		.Sqlite => sb.Append("?")
+	}
+}
+
+/// Returns the placeholder token for parameter `index` (1-based) in `dialect`.
+///
+/// PostgreSQL renders `$1`, `$2`, ...; MySQL and SQLite render `?`.
+pub fun Placeholder(dialect: Dialect, index: I64) -> String {
+	let sb = StringBuilder.WithCapacity(8)
+	AppendPlaceholder(sb, dialect, index)
+	sb.Build()
+}
+
+fun ValidateIdentifierBytes(bytes: Slice[U8]) -> Unit ! SqlBuilderError {
+	let n = bytes.Len()
+	if n == 0 {
+		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier must not be empty"))
+	}
+	if n > MAX_IDENTIFIER_BYTES {
+		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier exceeds 128 bytes"))
+	}
+	var dots: I64 = 0
+	var segLen: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == 0 as U8 {
+			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains NUL byte"))
+		}
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains control character"))
+		}
+		if b == b';' {
+			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains forbidden character ';'"))
+		}
+		if b == b'.' {
+			if segLen == 0 {
+				return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains an empty segment"))
+			}
+			dots += 1
+			if dots > MAX_IDENTIFIER_SEGMENTS - 1 {
+				return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier supports at most 2 segments"))
+			}
+			segLen = 0
+		} else {
+			segLen += 1
+		}
+		i += 1
+	}
+	if segLen == 0 {
+		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains an empty segment"))
+	}
+	.Ok(.())
+}
+
+/// Validates and appends a dialect-quoted identifier directly into `sb`.
+///
+/// Rejects empty names, NUL bytes, ASCII control characters, `;`, names longer than 128 bytes,
+/// empty segments (`a..b`, `.a`, `a.`), and more than two segments. Embedded quote characters are
+/// escaped SQL-standard style (`""` for PostgreSQL/SQLite, `` `` `` for MySQL).
+fun AppendIdent(sb: StringBuilder, dialect: Dialect, name: String) -> Unit ! SqlBuilderError {
+	let bytes = name.Bytes()
+	try ValidateIdentifierBytes(bytes)
+	let quote = match dialect {
+		.Postgres => b'"'
+		.Mysql => b'`'
+		.Sqlite => b'"'
+	}
+	var inSegment = false
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b == b'.' {
+			sb.AppendByte(quote)
+			sb.AppendByte(b'.')
+			inSegment = false
+		} else {
+			if !inSegment {
+				sb.AppendByte(quote)
+				inSegment = true
+			}
+			sb.AppendByte(b)
+			if b == quote {
+				sb.AppendByte(quote)
+			}
+		}
+		i += 1
+	}
+	if inSegment {
+		sb.AppendByte(quote)
+	}
+	.Ok(.())
+}
+
+/// Validates and dialect-quotes `name` (a single identifier or `table.column`).
+pub fun QuoteIdent(dialect: Dialect, name: String) -> String ! SqlBuilderError {
+	let sb = StringBuilder.WithCapacity(name.Len() + 4)
+	try AppendIdent(sb, dialect, name)
+	.Ok(sb.Build())
+}
+
+/// Converts an identifier with dialect quoting, or returns the error message for convenience helpers.
+fun QuoteIdentChecked(dialect: Dialect, name: String) -> String ! SqlBuilderError {
+	QuoteIdent(dialect, name)
+}
+
+/// SQL parameter value that maps 1:1 to the workspace drivers:
+/// `postgres.PgValue`, `mysql.MysqlValue`, and `sqlite.Value`.
+pub enum SqlParam {
+	Null
+	Bool(Bool)
+	Int(I64)
+	Float(F64)
+	Text(String)
+	Bytes(List[U8])
+}
+
+def SqlParam {
+	/// Returns a SQL `NULL` parameter.
+	pub fun OfNull() -> SqlParam {
+		.Null
+	}
+
+	/// Returns a boolean parameter.
+	pub fun OfBool(v: Bool) -> SqlParam {
+		.Bool(v)
+	}
+
+	/// Returns a signed 64-bit integer parameter.
+	pub fun OfInt(v: I64) -> SqlParam {
+		.Int(v)
+	}
+
+	/// Returns a floating-point parameter.
+	pub fun OfFloat(v: F64) -> SqlParam {
+		.Float(v)
+	}
+
+	/// Returns a UTF-8 text parameter.
+	pub fun OfStr(v: String) -> SqlParam {
+		.Text(v)
+	}
+
+	/// Returns a UTF-8 text parameter (alias of `OfStr`).
+	pub fun OfText(v: String) -> SqlParam {
+		.Text(v)
+	}
+
+	/// Returns a binary parameter.
+	pub fun OfBytes(v: List[U8]) -> SqlParam {
+		.Bytes(v)
+	}
+
+	/// Returns `true` if this parameter is SQL `NULL`.
+	pub fun IsNull(self) -> Bool {
+		match self {
+			.Null => true
+			_ => false
+		}
+	}
+}
+
+/// Result of rendering a query in a specific dialect.
+pub struct BuiltSql {
+	pub sql: String
+	pub params: List[SqlParam]
+}
+
+def BuiltSql {
+	/// Returns the number of bound parameters.
+	pub fun ParamCount(self) -> I64 {
+		self.params.Len()
+	}
+}
+
+/// Allocation and structural budgets enforced before/while rendering SQL.
+pub struct SqlLimits {
+	pub maxParams: I64 = 4096
+	pub maxColumns: I64 = 256
+	pub maxJoins: I64 = 32
+	pub maxSubqueryDepth: I64 = 16
+	pub maxSqlBytes: I64 = 262144
+}
+
+def SqlLimits {
+	/// Returns the default limits (`maxParams = 4096`, `maxColumns = 256`, `maxJoins = 32`,
+	/// `maxSubqueryDepth = 16`, `maxSqlBytes = 256 KiB`).
+	pub fun Default() -> SqlLimits {
+		SqlLimits{}
+	}
+}
+
+/// Returns a shallow copy of `items` with the same list handle element values.
+fun CloneList[T](items: List[T]) -> List[T] {
+	let out = List[T].WithCapacity(items.Len())
+	out.AppendSlice(items.AsSlice())
+	out
+}
+
+/// Returns a new list with `items` elements followed by `val` (exact capacity, no realloc).
+fun AppendOne[T](items: List[T], val: T) -> List[T] {
+	let out = List[T].WithCapacity(items.Len() + 1)
+	out.AppendSlice(items.AsSlice())
+	out.Push(val)
+	out
+}
+
+/// Appends `param` to `params` and its dialect placeholder to `sb`, enforcing `limits.maxParams`.
+fun AppendBoundParam(sb: StringBuilder, params: List[SqlParam], dialect: Dialect, limits: SqlLimits, param: SqlParam) -> Unit ! SqlBuilderError {
+	if params.Len() >= limits.maxParams {
+		return .Err(SqlBuilderError.LimitExceeded("sql-builder: parameter limit exceeded (max " + limits.maxParams.ToString() + ")"))
+	}
+	let idx = params.Len() + 1
+	params.Push(param)
+	AppendPlaceholder(sb, dialect, idx)
+	.Ok(.())
+}
+
+/// Appends raw parameters verbatim while enforcing `limits.maxParams`.
+fun AppendRawParams(params: List[SqlParam], rawParams: List[SqlParam], limits: SqlLimits) -> Unit ! SqlBuilderError {
+	if params.Len() + rawParams.Len() > limits.maxParams {
+		return .Err(SqlBuilderError.LimitExceeded("sql-builder: parameter limit exceeded (max " + limits.maxParams.ToString() + ")"))
+	}
+	for p in rawParams {
+		params.Push(p)
+	}
+	.Ok(.())
+}
+
+/// Fails with `.LimitExceeded` if the rendered SQL exceeds `limits.maxSqlBytes`.
+fun CheckSqlBytes(sb: StringBuilder, limits: SqlLimits) -> Unit ! SqlBuilderError {
+	if sb.Len() > limits.maxSqlBytes {
+		return .Err(SqlBuilderError.LimitExceeded("sql-builder: SQL size limit exceeded (max " + limits.maxSqlBytes.ToString() + " bytes)"))
+	}
+	.Ok(.())
+}
+
+/// Fails with `.LimitExceeded` if `count` exceeds `limits.maxColumns`.
+fun CheckColumnBudget(count: I64, limits: SqlLimits) -> Unit ! SqlBuilderError {
+	if count > limits.maxColumns {
+		return .Err(SqlBuilderError.LimitExceeded("sql-builder: column limit exceeded (max " + limits.maxColumns.ToString() + ")"))
+	}
+	.Ok(.())
+}

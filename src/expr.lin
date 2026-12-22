@@ -1,0 +1,354 @@
+//! SQL condition expressions, ordering specs, and join kinds.
+
+/// Join kind used by `SelectBuilder.Join`.
+pub enum JoinKind {
+	Inner
+	Left
+	Right
+	Full
+	Cross
+}
+
+def JoinKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Inner => "INNER JOIN"
+			.Left => "LEFT JOIN"
+			.Right => "RIGHT JOIN"
+			.Full => "FULL OUTER JOIN"
+			.Cross => "CROSS JOIN"
+		}
+	}
+}
+
+/// Ordering specification for an `ORDER BY` item.
+pub struct OrderBy {
+	pub column: String
+	pub descending: Bool = false
+}
+
+def OrderBy {
+	/// Orders by `column` ascending.
+	pub fun Asc(column: String) -> OrderBy {
+		OrderBy{ column: column; descending: false }
+	}
+
+	/// Orders by `column` descending.
+	pub fun Desc(column: String) -> OrderBy {
+		OrderBy{ column: column; descending: true }
+	}
+
+	/// Alias for `Asc`.
+	pub fun Column(column: String) -> OrderBy {
+		OrderBy{ column: column; descending: false }
+	}
+}
+
+/// A single JOIN clause rendered as `<kind> <table> ON <left> = <right>`.
+pub struct JoinClause {
+	pub kind: JoinKind
+	pub table: String
+	pub left: String
+	pub right: String
+}
+
+def JoinClause {
+	/// Creates a join clause equating `left` with `right`.
+	pub fun New(kind: JoinKind, table: String, left: String, right: String) -> JoinClause {
+		JoinClause{
+			kind: kind
+			table: table
+			left: left
+			right: right
+		}
+	}
+}
+
+/// Boolean SQL condition tree. All values carried by variants are bound as parameters.
+pub enum Cond {
+	Eq(String, SqlParam)
+	Ne(String, SqlParam)
+	Lt(String, SqlParam)
+	Lte(String, SqlParam)
+	Gt(String, SqlParam)
+	Gte(String, SqlParam)
+	In(String, List[SqlParam])
+	NotIn(String, List[SqlParam])
+	Like(String, SqlParam)
+	IsNull(String)
+	IsNotNull(String)
+	Between(String, SqlParam, SqlParam)
+	And(List[Cond])
+	Or(List[Cond])
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-060
+	// Direct recursive enum payloads lose their payload in Lin 0.20.2; box through List.
+	NotOf(List[Cond])
+	RawUnsafe(String, List[SqlParam])
+	Subquery(SelectBuilder)
+	Exists(SelectBuilder)
+	InSubquery(String, SelectBuilder)
+	NotInSubquery(String, SelectBuilder)
+}
+
+def Cond {
+	/// Creates `column = "text"` with the text bound as a parameter.
+	pub fun EqText(column: String, value: String) -> Cond {
+		Cond.Eq(column, SqlParam.Text(value))
+	}
+
+	/// Creates `column = int` with the integer bound as a parameter.
+	pub fun EqInt(column: String, value: I64) -> Cond {
+		Cond.Eq(column, SqlParam.Int(value))
+	}
+
+	/// Creates `column IN (...)` binding each integer as a parameter.
+	pub fun InInts(column: String, values: List[I64]) -> Cond {
+		let params = List[SqlParam].WithCapacity(values.Len())
+		for v in values {
+			params.Push(SqlParam.Int(v))
+		}
+		Cond.In(column, params)
+	}
+
+	/// Creates `column IN (...)` binding each string as a parameter.
+	pub fun InStrings(column: String, values: List[String]) -> Cond {
+		let params = List[SqlParam].WithCapacity(values.Len())
+		for v in values {
+			params.Push(SqlParam.Text(v))
+		}
+		Cond.In(column, params)
+	}
+
+	/// Creates `column NOT IN (...)` binding each string as a parameter.
+	pub fun NotInStrings(column: String, values: List[String]) -> Cond {
+		let params = List[SqlParam].WithCapacity(values.Len())
+		for v in values {
+			params.Push(SqlParam.Text(v))
+		}
+		Cond.NotIn(column, params)
+	}
+
+	/// Combines two conditions with `AND`.
+	pub fun Both(left: Cond, right: Cond) -> Cond {
+		Cond.And([left, right])
+	}
+
+	/// Combines two conditions with `OR`.
+	pub fun Either(left: Cond, right: Cond) -> Cond {
+		Cond.Or([left, right])
+	}
+
+	/// Negates a condition (`NOT (...)`).
+	pub fun Not(cond: Cond) -> Cond {
+		Cond.NotOf([cond])
+	}
+
+	/// Negates a condition (alias of `Not`).
+	pub fun Negate(cond: Cond) -> Cond {
+		Cond.NotOf([cond])
+	}
+
+	/// Creates an explicit raw SQL fragment with bound parameters.
+	///
+	/// This is the only API that emits caller-provided SQL text verbatim. Prefer the typed
+	/// condition variants; `RawUnsafe` exists for advanced constructs that the builder
+	/// does not model. Placeholders inside raw SQL are dialect-native and are not rewritten.
+	pub fun Raw(sql: String, params: List[SqlParam]) -> Cond {
+		Cond.RawUnsafe(sql, params)
+	}
+}
+
+/// Explicit namespace for the audited raw SQL escape hatch `Expr.RawUnsafe(sql, params)`.
+pub struct Expr {}
+
+def Expr {
+	/// Creates an explicit raw SQL fragment with bound parameters.
+	///
+	/// Raw SQL is emitted verbatim and its placeholders are dialect-native. Prefer the typed
+	/// `Cond` variants; this explicit `Unsafe` name exists to keep raw SQL auditable.
+	pub fun RawUnsafe(sql: String, params: List[SqlParam]) -> Cond {
+		Cond.RawUnsafe(sql, params)
+	}
+}
+
+/// Renders a list of conditions joined by `AND` into `sb`.
+fun AppendCondList(sb: StringBuilder, params: List[SqlParam], dialect: Dialect, limits: SqlLimits, depth: I64, conds: List[Cond]) -> Unit ! SqlBuilderError {
+	var i: I64 = 0
+	for i < conds.Len() {
+		if i > 0 {
+			sb.Append(" AND ")
+		}
+		try AppendCond(sb, params, dialect, limits, depth, conds[i])
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Renders `cond` into `sb`, appending values to `params`, enforcing SQL limits and subquery depth.
+fun AppendCond(sb: StringBuilder, params: List[SqlParam], dialect: Dialect, limits: SqlLimits, depth: I64, cond: Cond) -> Unit ! SqlBuilderError {
+	match cond {
+		.Eq(col, value) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" = ")
+			try AppendBoundParam(sb, params, dialect, limits, value)
+		}
+		.Ne(col, value) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" <> ")
+			try AppendBoundParam(sb, params, dialect, limits, value)
+		}
+		.Lt(col, value) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" < ")
+			try AppendBoundParam(sb, params, dialect, limits, value)
+		}
+		.Lte(col, value) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" <= ")
+			try AppendBoundParam(sb, params, dialect, limits, value)
+		}
+		.Gt(col, value) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" > ")
+			try AppendBoundParam(sb, params, dialect, limits, value)
+		}
+		.Gte(col, value) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" >= ")
+			try AppendBoundParam(sb, params, dialect, limits, value)
+		}
+		.In(col, values) => {
+			if values.Len() == 0 {
+				sb.Append("1 = 0")
+			} else {
+				try AppendIdent(sb, dialect, col)
+				sb.Append(" IN (")
+				var i: I64 = 0
+				for i < values.Len() {
+					if i > 0 {
+						sb.Append(", ")
+					}
+					try AppendBoundParam(sb, params, dialect, limits, values[i])
+					i += 1
+				}
+				sb.Append(")")
+			}
+		}
+		.NotIn(col, values) => {
+			if values.Len() == 0 {
+				sb.Append("1 = 1")
+			} else {
+				try AppendIdent(sb, dialect, col)
+				sb.Append(" NOT IN (")
+				var i: I64 = 0
+				for i < values.Len() {
+					if i > 0 {
+						sb.Append(", ")
+					}
+					try AppendBoundParam(sb, params, dialect, limits, values[i])
+					i += 1
+				}
+				sb.Append(")")
+			}
+		}
+		.Like(col, value) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" LIKE ")
+			try AppendBoundParam(sb, params, dialect, limits, value)
+		}
+		.IsNull(col) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" IS NULL")
+		}
+		.IsNotNull(col) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" IS NOT NULL")
+		}
+		.Between(col, low, high) => {
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" BETWEEN ")
+			try AppendBoundParam(sb, params, dialect, limits, low)
+			sb.Append(" AND ")
+			try AppendBoundParam(sb, params, dialect, limits, high)
+		}
+		.And(items) => {
+			if items.Len() == 0 {
+				sb.Append("1 = 1")
+			} else {
+				sb.Append("(")
+				var i: I64 = 0
+				for i < items.Len() {
+					if i > 0 {
+						sb.Append(" AND ")
+					}
+					try AppendCond(sb, params, dialect, limits, depth, items[i])
+					i += 1
+				}
+				sb.Append(")")
+			}
+		}
+		.Or(items) => {
+			if items.Len() == 0 {
+				sb.Append("1 = 0")
+			} else {
+				sb.Append("(")
+				var i: I64 = 0
+				for i < items.Len() {
+					if i > 0 {
+						sb.Append(" OR ")
+					}
+					try AppendCond(sb, params, dialect, limits, depth, items[i])
+					i += 1
+				}
+				sb.Append(")")
+			}
+		}
+		.NotOf(items) => {
+			sb.Append("NOT (")
+			try AppendCondList(sb, params, dialect, limits, depth, items)
+			sb.Append(")")
+		}
+		.RawUnsafe(raw, rawParams) => {
+			if raw.Len() > limits.maxSqlBytes {
+				return .Err(SqlBuilderError.LimitExceeded("sql-builder: raw SQL fragment exceeds maxSqlBytes"))
+			}
+			try AppendRawParams(params, rawParams, limits)
+			sb.Append(raw)
+		}
+		.Subquery(sub) => {
+			if depth + 1 > limits.maxSubqueryDepth {
+				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
+			}
+			sb.Append("(")
+			try AppendSelectInto(sb, params, dialect, limits, sub, depth + 1)
+			sb.Append(")")
+		}
+		.Exists(sub) => {
+			if depth + 1 > limits.maxSubqueryDepth {
+				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
+			}
+			sb.Append("EXISTS (")
+			try AppendSelectInto(sb, params, dialect, limits, sub, depth + 1)
+			sb.Append(")")
+		}
+		.InSubquery(col, sub) => {
+			if depth + 1 > limits.maxSubqueryDepth {
+				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
+			}
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" IN (")
+			try AppendSelectInto(sb, params, dialect, limits, sub, depth + 1)
+			sb.Append(")")
+		}
+		.NotInSubquery(col, sub) => {
+			if depth + 1 > limits.maxSubqueryDepth {
+				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
+			}
+			try AppendIdent(sb, dialect, col)
+			sb.Append(" NOT IN (")
+			try AppendSelectInto(sb, params, dialect, limits, sub, depth + 1)
+			sb.Append(")")
+		}
+	}
+	.Ok(.())
+}

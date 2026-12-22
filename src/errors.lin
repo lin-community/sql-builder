@@ -1,0 +1,79 @@
+//! Structured error values shared across `sql-builder` query builders and the migration planner.
+
+/// Error category returned by `sql-builder` APIs.
+pub enum SqlBuilderErrorKind {
+	InvalidIdentifier
+	EmptyQuery
+	EmptySet
+	LimitExceeded
+	DuplicateMigration
+	ChecksumMismatch
+	UnsafeUpdateWithoutWhere
+}
+
+def SqlBuilderErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidIdentifier => "invalid identifier"
+			.EmptyQuery => "empty query"
+			.EmptySet => "empty set"
+			.LimitExceeded => "limit exceeded"
+			.DuplicateMigration => "duplicate migration"
+			.ChecksumMismatch => "checksum mismatch"
+			.UnsafeUpdateWithoutWhere => "unsafe update without where"
+		}
+	}
+}
+
+/// Structured error returned when a query cannot be safely rendered or a migration plan is invalid.
+pub struct SqlBuilderError {
+	pub kind: SqlBuilderErrorKind
+	pub message: String
+}
+
+def SqlBuilderError {
+	/// Creates an error with an explicit kind and human-readable message.
+	pub fun New(kind: SqlBuilderErrorKind, message: String) -> SqlBuilderError {
+		SqlBuilderError{ kind: kind; message: message }
+	}
+
+	pub fun InvalidIdentifier(message: String) -> SqlBuilderError {
+		SqlBuilderError{ kind: .InvalidIdentifier; message: message }
+	}
+
+	pub fun EmptyQuery(message: String) -> SqlBuilderError {
+		SqlBuilderError{ kind: .EmptyQuery; message: message }
+	}
+
+	pub fun EmptySet(message: String) -> SqlBuilderError {
+		SqlBuilderError{ kind: .EmptySet; message: message }
+	}
+
+	pub fun LimitExceeded(message: String) -> SqlBuilderError {
+		SqlBuilderError{ kind: .LimitExceeded; message: message }
+	}
+
+	pub fun DuplicateMigration(message: String) -> SqlBuilderError {
+		SqlBuilderError{ kind: .DuplicateMigration; message: message }
+	}
+
+	pub fun ChecksumMismatch(message: String) -> SqlBuilderError {
+		SqlBuilderError{ kind: .ChecksumMismatch; message: message }
+	}
+
+	pub fun UnsafeUpdateWithoutWhere(message: String) -> SqlBuilderError {
+		SqlBuilderError{ kind: .UnsafeUpdateWithoutWhere; message: message }
+	}
+
+	/// Returns the structured error kind.
+	pub fun Kind(self) -> SqlBuilderErrorKind {
+		self.kind
+	}
+}
+
+def SqlBuilderError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.message
+	}
+}
