@@ -1,0 +1,156 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+SQL dialects, identifier quoting, placeholders, parameter values, limits, and built SQL output.
+- `pub const MAX_IDENTIFIER_BYTES: I64` — Maximum identifier length in bytes accepted by `QuoteIdent`.
+- `pub const MAX_IDENTIFIER_SEGMENTS: I64` — Maximum number of dot-separated segments accepted in a qualified identifier (`table.column`).
+- `pub enum Dialect { Postgres Mysql Sqlite }` — Supported SQL dialects aligned with the workspace `postgres`, `mysql`, and `sqlite` drivers.
+- `pub fun Dialect.ToString(self) -> String`
+- `pub fun Dialect.Name(self) -> String` — Returns the canonical lowercase dialect name.
+- `pub fun Dialect.Placeholder(self, index: I64) -> String` — Returns the placeholder token for 1-based parameter `index`.
+- `pub fun Dialect.QuoteIdent(self, name: String) -> Result[String,SqlBuilderError]` — Validates and quotes an identifier (or two-segment `table.column` name) for this dialect.
+- `pub fun Placeholder(dialect: Dialect, index: I64) -> String` — Returns the placeholder token for parameter `index` (1-based) in `dialect`.
+- `pub fun QuoteIdent(dialect: Dialect, name: String) -> Result[String,SqlBuilderError]` — Validates and dialect-quotes `name` (a single identifier or `table.column`).
+- `pub enum SqlParam { Null Bool(Bool) Int(I64) Float(F64) Text(String) Bytes(List[U8]) }` — SQL parameter value that maps 1:1 to the workspace drivers:
+- `pub fun SqlParam.OfNull() -> SqlParam` — Returns a SQL `NULL` parameter.
+- `pub fun SqlParam.OfBool(v: Bool) -> SqlParam` — Returns a boolean parameter.
+- `pub fun SqlParam.OfInt(v: I64) -> SqlParam` — Returns a signed 64-bit integer parameter.
+- `pub fun SqlParam.OfFloat(v: F64) -> SqlParam` — Returns a floating-point parameter.
+- `pub fun SqlParam.OfStr(v: String) -> SqlParam` — Returns a UTF-8 text parameter.
+- `pub fun SqlParam.OfText(v: String) -> SqlParam` — Returns a UTF-8 text parameter (alias of `OfStr`).
+- `pub fun SqlParam.OfBytes(v: List[U8]) -> SqlParam` — Returns a binary parameter.
+- `pub fun SqlParam.IsNull(self) -> Bool` — Returns `true` if this parameter is SQL `NULL`.
+- `pub struct BuiltSql { pub sql: String pub params: List[SqlParam] }` — Result of rendering a query in a specific dialect.
+- `pub fun BuiltSql.ParamCount(self) -> I64` — Returns the number of bound parameters.
+- `pub struct SqlLimits { pub maxParams: I64 pub maxColumns: I64 pub maxJoins: I64 pub maxSubqueryDepth: I64 pub maxSqlBytes: I64 }` — Allocation and structural budgets enforced before/while rendering SQL.
+- `pub fun SqlLimits.Default() -> SqlLimits` — Returns the default limits (`maxParams = 4096`, `maxColumns = 256`, `maxJoins = 32`,
+- `pub struct SetClause { pub column: String pub value: SqlParam }` — A single `column = value` assignment used by `UpdateBuilder`.
+- `pub fun SetClause.New(column: String, value: SqlParam) -> SetClause` — Creates an assignment with `column` and bound `value`.
+- `pub struct InsertBuilder { /* private fields */ }` — Builder for a parameterized `INSERT` statement (single or batch rows).
+- `pub fun InsertBuilder.New() -> InsertBuilder` — Creates an empty INSERT builder.
+- `pub fun InsertBuilder.Table(self, table: String) -> InsertBuilder` — Sets the target table.
+- `pub fun InsertBuilder.Into(self, table: String) -> InsertBuilder` — Alias for `Table`.
+- `pub fun InsertBuilder.Columns(self, columns: List[String]) -> InsertBuilder` — Replaces the target column list.
+- `pub fun InsertBuilder.Column(self, column: String) -> InsertBuilder` — Appends a target column.
+- `pub fun InsertBuilder.Value(self, row: List[SqlParam]) -> InsertBuilder` — Appends one row of bound values.
+- `pub fun InsertBuilder.Values(self, rows: List[List[SqlParam]]) -> InsertBuilder` — Appends a batch of rows of bound values.
+- `pub fun InsertBuilder.OnConflictDoNothing(self) -> InsertBuilder` — Adds conflict-ignore semantics: PostgreSQL/SQLite emit `ON CONFLICT DO NOTHING`,
+- `pub fun InsertBuilder.Returning(self, columns: List[String]) -> InsertBuilder` — Adds a `RETURNING` column list.
+- `pub fun InsertBuilder.Build(self, dialect: Dialect) -> Result[BuiltSql,SqlBuilderError]` — Renders the INSERT statement for `dialect` with default `SqlLimits`.
+- `pub fun InsertBuilder.BuildWith(self, dialect: Dialect, limits: SqlLimits) -> Result[BuiltSql,SqlBuilderError]` — Renders the INSERT statement for `dialect` with explicit `limits`.
+- `pub struct UpdateBuilder { /* private fields */ }` — Builder for a parameterized `UPDATE` statement. Full-table updates are rejected unless
+- `pub fun UpdateBuilder.New() -> UpdateBuilder` — Creates an empty UPDATE builder.
+- `pub fun UpdateBuilder.Table(self, table: String) -> UpdateBuilder` — Sets the target table.
+- `pub fun UpdateBuilder.Set(self, column: String, value: SqlParam) -> UpdateBuilder` — Appends a `column = value` assignment.
+- `pub fun UpdateBuilder.SetNull(self, column: String) -> UpdateBuilder` — Appends `column = NULL`.
+- `pub fun UpdateBuilder.Where(self, cond: Cond) -> UpdateBuilder` — Appends a WHERE condition (multiple calls are combined with `AND`).
+- `pub fun UpdateBuilder.WhereEq(self, column: String, value: SqlParam) -> UpdateBuilder` — Appends `column = value` to WHERE.
+- `pub fun UpdateBuilder.WhereEqText(self, column: String, value: String) -> UpdateBuilder` — Appends `column = text` to WHERE.
+- `pub fun UpdateBuilder.WhereEqInt(self, column: String, value: I64) -> UpdateBuilder` — Appends `column = int` to WHERE.
+- `pub fun UpdateBuilder.WhereIn(self, column: String, values: List[SqlParam]) -> UpdateBuilder` — Appends `column IN (values...)` to WHERE.
+- `pub fun UpdateBuilder.WhereNotIn(self, column: String, values: List[SqlParam]) -> UpdateBuilder` — Appends `column NOT IN (values...)` to WHERE.
+- `pub fun UpdateBuilder.AllowFullTable(self) -> UpdateBuilder` — Explicitly allows an UPDATE without a WHERE clause.
+- `pub fun UpdateBuilder.UnsafeUpdateWithoutWhere(self) -> UpdateBuilder` — Explicit audited opt-in for a full-table UPDATE (alias of `AllowFullTable`).
+- `pub fun UpdateBuilder.Returning(self, columns: List[String]) -> UpdateBuilder` — Adds a `RETURNING` column list.
+- `pub fun UpdateBuilder.Build(self, dialect: Dialect) -> Result[BuiltSql,SqlBuilderError]` — Renders the UPDATE statement for `dialect` with default `SqlLimits`.
+- `pub fun UpdateBuilder.BuildWith(self, dialect: Dialect, limits: SqlLimits) -> Result[BuiltSql,SqlBuilderError]` — Renders the UPDATE statement for `dialect` with explicit `limits`.
+- `pub struct DeleteBuilder { /* private fields */ }` — Builder for a parameterized `DELETE` statement. Full-table deletes are rejected unless
+- `pub fun DeleteBuilder.New() -> DeleteBuilder` — Creates an empty DELETE builder.
+- `pub fun DeleteBuilder.Table(self, table: String) -> DeleteBuilder` — Sets the target table.
+- `pub fun DeleteBuilder.From(self, table: String) -> DeleteBuilder` — Alias for `Table`.
+- `pub fun DeleteBuilder.Where(self, cond: Cond) -> DeleteBuilder` — Appends a WHERE condition (multiple calls are combined with `AND`).
+- `pub fun DeleteBuilder.WhereEq(self, column: String, value: SqlParam) -> DeleteBuilder` — Appends `column = value` to WHERE.
+- `pub fun DeleteBuilder.WhereEqText(self, column: String, value: String) -> DeleteBuilder` — Appends `column = text` to WHERE.
+- `pub fun DeleteBuilder.WhereEqInt(self, column: String, value: I64) -> DeleteBuilder` — Appends `column = int` to WHERE.
+- `pub fun DeleteBuilder.WhereIn(self, column: String, values: List[SqlParam]) -> DeleteBuilder` — Appends `column IN (values...)` to WHERE.
+- `pub fun DeleteBuilder.WhereNotIn(self, column: String, values: List[SqlParam]) -> DeleteBuilder` — Appends `column NOT IN (values...)` to WHERE.
+- `pub fun DeleteBuilder.AllowFullTable(self) -> DeleteBuilder` — Explicitly allows a DELETE without a WHERE clause.
+- `pub fun DeleteBuilder.UnsafeDeleteWithoutWhere(self) -> DeleteBuilder` — Explicit audited opt-in for a full-table DELETE (alias of `AllowFullTable`).
+- `pub fun DeleteBuilder.Returning(self, columns: List[String]) -> DeleteBuilder` — Adds a `RETURNING` column list.
+- `pub fun DeleteBuilder.Build(self, dialect: Dialect) -> Result[BuiltSql,SqlBuilderError]` — Renders the DELETE statement for `dialect` with default `SqlLimits`.
+- `pub fun DeleteBuilder.BuildWith(self, dialect: Dialect, limits: SqlLimits) -> Result[BuiltSql,SqlBuilderError]` — Renders the DELETE statement for `dialect` with explicit `limits`.
+- `pub enum SqlBuilderErrorKind { InvalidIdentifier EmptyQuery EmptySet LimitExceeded DuplicateMigration ChecksumMismatch UnsafeUpdateWithoutWhere }` — Error category returned by `sql-builder` APIs.
+- `pub fun SqlBuilderErrorKind.ToString(self) -> String`
+- `pub struct SqlBuilderError { pub kind: SqlBuilderErrorKind pub message: String }` — Structured error returned when a query cannot be safely rendered or a migration plan is invalid.
+- `pub fun SqlBuilderError.New(kind: SqlBuilderErrorKind, message: String) -> SqlBuilderError` — Creates an error with an explicit kind and human-readable message.
+- `pub fun SqlBuilderError.InvalidIdentifier(message: String) -> SqlBuilderError`
+- `pub fun SqlBuilderError.EmptyQuery(message: String) -> SqlBuilderError`
+- `pub fun SqlBuilderError.EmptySet(message: String) -> SqlBuilderError`
+- `pub fun SqlBuilderError.LimitExceeded(message: String) -> SqlBuilderError`
+- `pub fun SqlBuilderError.DuplicateMigration(message: String) -> SqlBuilderError`
+- `pub fun SqlBuilderError.ChecksumMismatch(message: String) -> SqlBuilderError`
+- `pub fun SqlBuilderError.UnsafeUpdateWithoutWhere(message: String) -> SqlBuilderError`
+- `pub fun SqlBuilderError.Kind(self) -> SqlBuilderErrorKind` — Returns the structured error kind.
+- `pub fun SqlBuilderError.ToString(self) -> String`
+- `pub enum JoinKind { Inner Left Right Full Cross }` — Join kind used by `SelectBuilder.Join`.
+- `pub fun JoinKind.ToString(self) -> String`
+- `pub struct OrderBy { pub column: String pub descending: Bool }` — Ordering specification for an `ORDER BY` item.
+- `pub fun OrderBy.Asc(column: String) -> OrderBy` — Orders by `column` ascending.
+- `pub fun OrderBy.Desc(column: String) -> OrderBy` — Orders by `column` descending.
+- `pub fun OrderBy.Column(column: String) -> OrderBy` — Alias for `Asc`.
+- `pub struct JoinClause { pub kind: JoinKind pub table: String pub left: String pub right: String }` — A single JOIN clause rendered as `<kind> <table> ON <left> = <right>`.
+- `pub fun JoinClause.New(kind: JoinKind, table: String, left: String, right: String) -> JoinClause` — Creates a join clause equating `left` with `right`.
+- `pub enum Cond { Eq(String, SqlParam) Ne(String, SqlParam) Lt(String, SqlParam) Lte(String, SqlParam) Gt(String, SqlParam) Gte(String, SqlParam) In(String, List[SqlParam]) NotIn(String, List[SqlParam]) Like(String, SqlParam) IsNull(String) IsNotNull(String) Between(String, SqlParam, SqlParam) And(List[Cond]) Or(List[Cond]) NotOf(List[Cond]) RawUnsafe(String, List[SqlParam]) Subquery(SelectBuilder) Exists(SelectBuilder) InSubquery(String, SelectBuilder) NotInSubquery(String, SelectBuilder) }` — Boolean SQL condition tree. All values carried by variants are bound as parameters.
+- `pub fun Cond.EqText(column: String, value: String) -> Cond` — Creates `column = "text"` with the text bound as a parameter.
+- `pub fun Cond.EqInt(column: String, value: I64) -> Cond` — Creates `column = int` with the integer bound as a parameter.
+- `pub fun Cond.InInts(column: String, values: List[I64]) -> Cond` — Creates `column IN (...)` binding each integer as a parameter.
+- `pub fun Cond.InStrings(column: String, values: List[String]) -> Cond` — Creates `column IN (...)` binding each string as a parameter.
+- `pub fun Cond.NotInStrings(column: String, values: List[String]) -> Cond` — Creates `column NOT IN (...)` binding each string as a parameter.
+- `pub fun Cond.Both(left: Cond, right: Cond) -> Cond` — Combines two conditions with `AND`.
+- `pub fun Cond.Either(left: Cond, right: Cond) -> Cond` — Combines two conditions with `OR`.
+- `pub fun Cond.Not(cond: Cond) -> Cond` — Negates a condition (`NOT (...)`).
+- `pub fun Cond.Negate(cond: Cond) -> Cond` — Negates a condition (alias of `Not`).
+- `pub fun Cond.Raw(sql: String, params: List[SqlParam]) -> Cond` — Creates an explicit raw SQL fragment with bound parameters.
+- `pub struct Expr {}` — Explicit namespace for the audited raw SQL escape hatch `Expr.RawUnsafe(sql, params)`.
+- `pub fun Expr.RawUnsafe(sql: String, params: List[SqlParam]) -> Cond` — Creates an explicit raw SQL fragment with bound parameters.
+- `pub struct Migration { pub version: I64 pub name: String pub upSql: String pub downSql: String }` — A single versioned migration with forward and rollback SQL.
+- `pub fun Migration.New(version: I64, name: String, upSql: String, downSql: String) -> Migration` — Creates a migration record.
+- `pub fun Migration.Checksum(self) -> String` — Returns the SHA-256 hex checksum of this migration.
+- `pub struct AppliedMigration { pub version: I64 pub name: String pub checksum: String }` — An already-applied migration recorded in `schema_migrations`.
+- `pub fun AppliedMigration.Eq(self, other: AppliedMigration) -> Bool`
+- `pub fun AppliedMigration.Cmp(self, other: AppliedMigration) -> Ordering`
+- `pub fun AppliedMigration.New(version: I64, name: String, checksum: String) -> AppliedMigration` — Creates an applied migration entry from explicit fields.
+- `pub fun AppliedMigration.For(migration: Migration) -> AppliedMigration` — Creates an applied migration entry with the checksum computed from `migration`.
+- `pub fun Checksum(migration: Migration) -> String` — Computes the canonical SHA-256 hex checksum for `migration`.
+- `pub fun PlanUp(migrations: List[Migration], applied: List[AppliedMigration]) -> Result[List[Migration],SqlBuilderError]` — Builds the deterministic pending-upgrade plan: migrations sorted ascending by version,
+- `pub fun MigrationPlan(migrations: List[Migration], applied: List[AppliedMigration]) -> Result[List[Migration],SqlBuilderError]` — Alias of `PlanUp` for callers that prefer an explicit planner name.
+- `pub fun PlanDown(migrations: List[Migration], applied: List[AppliedMigration], steps: I64) -> Result[List[Migration],SqlBuilderError]` — Builds the deterministic rollback plan: the most recently applied migrations in descending
+- `pub fun MigrationsTableDdl(dialect: Dialect) -> String` — Returns the dialect-specific `schema_migrations` DDL used by the migration planner.
+- `pub struct SelectBuilder { /* private fields */ }`
+- `pub fun SelectBuilder.New() -> SelectBuilder` — Creates an empty SELECT builder.
+- `pub fun SelectBuilder.From(self, table: String) -> SelectBuilder` — Sets the FROM table (single identifier or `table` alias-free qualified name).
+- `pub fun SelectBuilder.Columns(self, columns: List[String]) -> SelectBuilder` — Replaces the selected columns. An empty list selects `*`.
+- `pub fun SelectBuilder.Column(self, column: String) -> SelectBuilder` — Appends a selected column to the column list.
+- `pub fun SelectBuilder.Distinct(self) -> SelectBuilder` — Enables `SELECT DISTINCT`.
+- `pub fun SelectBuilder.Join(self, kind: JoinKind, table: String, left: String, right: String) -> SelectBuilder` — Appends a JOIN with `ON left = right` (both columns are quoted identifiers).
+- `pub fun SelectBuilder.JoinClause(self, clause: JoinClause) -> SelectBuilder` — Appends a pre-built `JoinClause`.
+- `pub fun SelectBuilder.Where(self, cond: Cond) -> SelectBuilder` — Appends a WHERE condition (multiple calls are combined with `AND`).
+- `pub fun SelectBuilder.WhereEq(self, column: String, value: SqlParam) -> SelectBuilder` — Appends `column = value` to WHERE.
+- `pub fun SelectBuilder.WhereEqText(self, column: String, value: String) -> SelectBuilder` — Appends `column = text` to WHERE.
+- `pub fun SelectBuilder.WhereEqInt(self, column: String, value: I64) -> SelectBuilder` — Appends `column = int` to WHERE.
+- `pub fun SelectBuilder.WhereIn(self, column: String, values: List[SqlParam]) -> SelectBuilder` — Appends `column IN (values...)` to WHERE (empty list renders `1 = 0`).
+- `pub fun SelectBuilder.WhereNotIn(self, column: String, values: List[SqlParam]) -> SelectBuilder` — Appends `column NOT IN (values...)` to WHERE (empty list renders `1 = 1`).
+- `pub fun SelectBuilder.GroupBy(self, columns: List[String]) -> SelectBuilder` — Replaces the GROUP BY column list.
+- `pub fun SelectBuilder.Having(self, cond: Cond) -> SelectBuilder` — Appends a HAVING condition (multiple calls are combined with `AND`).
+- `pub fun SelectBuilder.OrderBy(self, order: OrderBy) -> SelectBuilder` — Appends an ORDER BY item.
+- `pub fun SelectBuilder.OrderByAsc(self, column: String) -> SelectBuilder` — Appends an ascending ORDER BY column.
+- `pub fun SelectBuilder.OrderByDesc(self, column: String) -> SelectBuilder` — Appends a descending ORDER BY column.
+- `pub fun SelectBuilder.Limit(self, n: I64) -> SelectBuilder` — Sets `LIMIT n`.
+- `pub fun SelectBuilder.Offset(self, n: I64) -> SelectBuilder` — Sets `OFFSET n`.
+- `pub fun SelectBuilder.ForUpdate(self) -> SelectBuilder` — Appends `FOR UPDATE`.
+- `pub fun SelectBuilder.Build(self, dialect: Dialect) -> Result[BuiltSql,SqlBuilderError]` — Renders the query for `dialect` with default `SqlLimits`.
+- `pub fun SelectBuilder.BuildWith(self, dialect: Dialect, limits: SqlLimits) -> Result[BuiltSql,SqlBuilderError]` — Renders the query for `dialect` with explicit `limits`.
+
