@@ -16,21 +16,21 @@ def SetClause {
 /// Builder for a parameterized `INSERT` statement (single or batch rows).
 pub struct InsertBuilder {
 	table: String
-	columns: List[String]
-	rows: List[List[SqlParam]]
+	columns: ?List[String]
+	rows: ?List[List[SqlParam]]
 	conflictDoNothing: Bool
-	returning: List[String]
+	returning: ?List[String]
 }
 
 def InsertBuilder {
-	/// Creates an empty INSERT builder.
+	/// Creates an empty INSERT builder (zero heap allocations until clauses are added).
 	pub fun New() -> InsertBuilder {
 		InsertBuilder{
 			table: ""
-			columns: []
-			rows: []
+			columns: .None
+			rows: .None
 			conflictDoNothing: false
-			returning: []
+			returning: .None
 		}
 	}
 
@@ -49,34 +49,46 @@ def InsertBuilder {
 	/// Replaces the target column list.
 	pub fun Columns(self, columns: List[String]) -> InsertBuilder {
 		var b = self
-		b.columns = CloneList[String](columns)
+		b.columns = if columns.Len() == 0 {
+			.None
+		} else {
+			.Some(CloneList[String](columns))
+		}
 		b
 	}
 
 	/// Appends a target column.
 	pub fun Column(self, column: String) -> InsertBuilder {
 		var b = self
-		b.columns = AppendOne[String](self.columns, column)
+		b.columns = AppendOneOpt[String](self.columns, column)
 		b
 	}
 
 	/// Appends one row of bound values.
 	pub fun Value(self, row: List[SqlParam]) -> InsertBuilder {
 		var b = self
-		let rows = List[List[SqlParam]].WithCapacity(self.rows.Len() + 1)
-		rows.AppendSlice(self.rows.AsSlice())
-		rows.Push(row)
-		b.rows = rows
+		b.rows = AppendOneOpt[List[SqlParam]](self.rows, row)
 		b
 	}
 
 	/// Appends a batch of rows of bound values.
 	pub fun Values(self, rows: List[List[SqlParam]]) -> InsertBuilder {
 		var b = self
-		let merged = List[List[SqlParam]].WithCapacity(self.rows.Len() + rows.Len())
-		merged.AppendSlice(self.rows.AsSlice())
-		merged.AppendSlice(rows.AsSlice())
-		b.rows = merged
+		match self.rows {
+			.None => {
+				b.rows = if rows.Len() == 0 {
+					.None
+				} else {
+					.Some(CloneList[List[SqlParam]](rows))
+				}
+			}
+			.Some(existing) => {
+				let merged = List[List[SqlParam]].WithCapacity(existing.Len() + rows.Len())
+				merged.AppendSlice(existing.AsSlice())
+				merged.AppendSlice(rows.AsSlice())
+				b.rows = .Some(merged)
+			}
+		}
 		b
 	}
 
@@ -91,7 +103,11 @@ def InsertBuilder {
 	/// Adds a `RETURNING` column list.
 	pub fun Returning(self, columns: List[String]) -> InsertBuilder {
 		var b = self
-		b.returning = CloneList[String](columns)
+		b.returning = if columns.Len() == 0 {
+			.None
+		} else {
+			.Some(CloneList[String](columns))
+		}
 		b
 	}
 
@@ -105,15 +121,23 @@ def InsertBuilder {
 		if self.table.Len() == 0 {
 			return .Err(SqlBuilderError.EmptyQuery("sql-builder: INSERT requires Table(name)"))
 		}
-		if self.rows.Len() == 0 {
-			return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT requires at least one row"))
+		let rows = match self.rows {
+			.None => return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT requires at least one row"))
+			.Some(rs) => {
+				if rs.Len() == 0 {
+					return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT requires at least one row"))
+				}
+				rs
+			}
 		}
-		try CheckColumnBudget(self.columns.Len(), limits)
-		try CheckColumnBudget(self.returning.Len(), limits)
+		let columnCount = OptListLen[String](self.columns)
+		let retCount = OptListLen[String](self.returning)
+		try CheckColumnBudget(columnCount, limits)
+		try CheckColumnBudget(retCount, limits)
 
-		let columnCount = self.columns.Len()
+		let rowCount = rows.Len()
 		let width = if columnCount == 0 {
-			self.rows[0].Len()
+			rows[0].Len()
 		} else {
 			columnCount
 		}
@@ -121,19 +145,18 @@ def InsertBuilder {
 			return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT rows must contain at least one value"))
 		}
 		var ri: I64 = 0
-		for ri < self.rows.Len() {
-			let row = self.rows[ri]
-			if row.Len() != width {
+		for ri < rowCount {
+			if rows[ri].Len() != width {
 				return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT row width does not match column count"))
 			}
 			ri += 1
 		}
 
-		if self.rows.Len() > limits.maxParams / width {
+		if rowCount > limits.maxParams / width {
 			return .Err(SqlBuilderError.LimitExceeded("sql-builder: parameter limit exceeded (max " + limits.maxParams.ToString() + ")"))
 		}
-		let totalParams = self.rows.Len() * width
-		var sqlCap = 160 + self.rows.Len() * (width * 6 + 8)
+		let totalParams = rowCount * width
+		var sqlCap = 160 + rowCount * (width * 6 + 8)
 		let maxCap = limits.maxSqlBytes + 64
 		if maxCap > 64 && sqlCap > maxCap {
 			sqlCap = maxCap
@@ -154,38 +177,75 @@ def InsertBuilder {
 			sb.Append("INSERT INTO ")
 		}
 		try AppendIdent(sb, dialect, self.table)
-		if columnCount > 0 {
-			sb.Append(" (")
-			try AppendColumnList(sb, dialect, self.columns)
-			sb.Append(")")
+		if let .Some(cols) = self.columns {
+			if cols.Len() > 0 {
+				sb.Append(" (")
+				try AppendColumnList(sb, dialect, cols)
+				sb.AppendByte(b')')
+			}
 		}
 		sb.Append(" VALUES ")
 
-		ri = 0
-		for ri < self.rows.Len() {
-			if ri > 0 {
-				sb.Append(", ")
-			}
-			let row = self.rows[ri]
-			sb.Append("(")
+		let isPostgres = match dialect {
+			.Postgres => true
+			_ => false
+		}
+		if !isPostgres {
+			// MySQL/SQLite: build the row placeholder tuple once and bulk-append for every row.
+			let tplSb = StringBuilder.WithCapacity(width * 3 + 2)
+			tplSb.AppendByte(b'(')
 			var ci: I64 = 0
-			for ci < row.Len() {
+			for ci < width {
 				if ci > 0 {
-					sb.Append(", ")
+					tplSb.Append(", ")
 				}
-				try AppendBoundParam(sb, params, dialect, limits, row[ci])
+				tplSb.AppendByte(b'?')
 				ci += 1
 			}
-			sb.Append(")")
-			ri += 1
+			tplSb.AppendByte(b')')
+			let tpl = tplSb.Build()
+			ri = 0
+			for ri < rowCount {
+				if ri > 0 {
+					sb.Append(", ")
+				}
+				sb.Append(tpl)
+				params.AppendSlice(rows[ri].AsSlice())
+				ri += 1
+			}
+		} else {
+			// PostgreSQL: totalParams <= limits.maxParams is already guaranteed above.
+			var pIdx: I64 = 1
+			ri = 0
+			for ri < rowCount {
+				if ri > 0 {
+					sb.Append(", ")
+				}
+				let row = rows[ri]
+				params.AppendSlice(row.AsSlice())
+				sb.AppendByte(b'(')
+				var ci: I64 = 0
+				for ci < width {
+					if ci > 0 {
+						sb.Append(", ")
+					}
+					AppendPlaceholder(sb, .Postgres, pIdx)
+					pIdx += 1
+					ci += 1
+				}
+				sb.AppendByte(b')')
+				ri += 1
+			}
 		}
 
 		if self.conflictDoNothing && !useInsertIgnore {
 			sb.Append(" ON CONFLICT DO NOTHING")
 		}
-		if self.returning.Len() > 0 {
-			sb.Append(" RETURNING ")
-			try AppendColumnList(sb, dialect, self.returning)
+		if let .Some(ret) = self.returning {
+			if ret.Len() > 0 {
+				sb.Append(" RETURNING ")
+				try AppendColumnList(sb, dialect, ret)
+			}
 		}
 		try CheckSqlBytes(sb, limits)
 		.Ok(BuiltSql{ sql: sb.Build(); params: params })
@@ -196,21 +256,21 @@ def InsertBuilder {
 /// `AllowFullTable()` or `UnsafeUpdateWithoutWhere()` is called explicitly.
 pub struct UpdateBuilder {
 	table: String
-	sets: List[SetClause]
-	wheres: List[Cond]
+	sets: ?List[SetClause]
+	wheres: ?List[Cond]
 	allowFullTable: Bool
-	returning: List[String]
+	returning: ?List[String]
 }
 
 def UpdateBuilder {
-	/// Creates an empty UPDATE builder.
+	/// Creates an empty UPDATE builder (zero heap allocations until clauses are added).
 	pub fun New() -> UpdateBuilder {
 		UpdateBuilder{
 			table: ""
-			sets: []
-			wheres: []
+			sets: .None
+			wheres: .None
 			allowFullTable: false
-			returning: []
+			returning: .None
 		}
 	}
 
@@ -224,7 +284,7 @@ def UpdateBuilder {
 	/// Appends a `column = value` assignment.
 	pub fun Set(self, column: String, value: SqlParam) -> UpdateBuilder {
 		var b = self
-		b.sets = AppendOne[SetClause](self.sets, SetClause.New(column, value))
+		b.sets = AppendOneOpt[SetClause](self.sets, SetClause.New(column, value))
 		b
 	}
 
@@ -236,7 +296,7 @@ def UpdateBuilder {
 	/// Appends a WHERE condition (multiple calls are combined with `AND`).
 	pub fun Where(self, cond: Cond) -> UpdateBuilder {
 		var b = self
-		b.wheres = AppendOne[Cond](self.wheres, cond)
+		b.wheres = AppendOneOpt[Cond](self.wheres, cond)
 		b
 	}
 
@@ -280,7 +340,11 @@ def UpdateBuilder {
 	/// Adds a `RETURNING` column list.
 	pub fun Returning(self, columns: List[String]) -> UpdateBuilder {
 		var b = self
-		b.returning = CloneList[String](columns)
+		b.returning = if columns.Len() == 0 {
+			.None
+		} else {
+			.Some(CloneList[String](columns))
+		}
 		b
 	}
 
@@ -294,38 +358,50 @@ def UpdateBuilder {
 		if self.table.Len() == 0 {
 			return .Err(SqlBuilderError.EmptyQuery("sql-builder: UPDATE requires Table(name)"))
 		}
-		if self.sets.Len() == 0 {
-			return .Err(SqlBuilderError.EmptySet("sql-builder: UPDATE requires at least one Set assignment"))
+		let sets = match self.sets {
+			.None => return .Err(SqlBuilderError.EmptySet("sql-builder: UPDATE requires at least one Set assignment"))
+			.Some(ss) => {
+				if ss.Len() == 0 {
+					return .Err(SqlBuilderError.EmptySet("sql-builder: UPDATE requires at least one Set assignment"))
+				}
+				ss
+			}
 		}
-		try CheckColumnBudget(self.sets.Len(), limits)
-		try CheckColumnBudget(self.returning.Len(), limits)
-		if self.wheres.Len() == 0 && !self.allowFullTable {
+		let whereLen = OptListLen[Cond](self.wheres)
+		try CheckColumnBudget(sets.Len(), limits)
+		try CheckColumnBudget(OptListLen[String](self.returning), limits)
+		if whereLen == 0 && !self.allowFullTable {
 			return .Err(SqlBuilderError.UnsafeUpdateWithoutWhere("sql-builder: UPDATE without WHERE rejected (use Where(...) or explicit AllowFullTable()/UnsafeUpdateWithoutWhere())"))
 		}
 
 		let sb = StringBuilder.WithCapacity(192)
-		let params = List[SqlParam].WithCapacity(8 + self.wheres.Len() * 2)
+		let params = List[SqlParam].WithCapacity(sets.Len() + whereLen * 2 + 4)
 		sb.Append("UPDATE ")
 		try AppendIdent(sb, dialect, self.table)
 		sb.Append(" SET ")
 		var si: I64 = 0
-		for si < self.sets.Len() {
+		let sn = sets.Len()
+		for si < sn {
 			if si > 0 {
 				sb.Append(", ")
 			}
-			let clause = self.sets[si]
+			let clause = sets[si]
 			try AppendIdent(sb, dialect, clause.column)
 			sb.Append(" = ")
 			try AppendBoundParam(sb, params, dialect, limits, clause.value)
 			si += 1
 		}
-		if self.wheres.Len() > 0 {
-			sb.Append(" WHERE ")
-			try AppendCondList(sb, params, dialect, limits, 0, self.wheres)
+		if let .Some(wheres) = self.wheres {
+			if wheres.Len() > 0 {
+				sb.Append(" WHERE ")
+				try AppendCondList(sb, params, dialect, limits, 0, wheres)
+			}
 		}
-		if self.returning.Len() > 0 {
-			sb.Append(" RETURNING ")
-			try AppendColumnList(sb, dialect, self.returning)
+		if let .Some(ret) = self.returning {
+			if ret.Len() > 0 {
+				sb.Append(" RETURNING ")
+				try AppendColumnList(sb, dialect, ret)
+			}
 		}
 		try CheckSqlBytes(sb, limits)
 		.Ok(BuiltSql{ sql: sb.Build(); params: params })
@@ -336,19 +412,19 @@ def UpdateBuilder {
 /// `AllowFullTable()` or `UnsafeDeleteWithoutWhere()` is called explicitly.
 pub struct DeleteBuilder {
 	table: String
-	wheres: List[Cond]
+	wheres: ?List[Cond]
 	allowFullTable: Bool
-	returning: List[String]
+	returning: ?List[String]
 }
 
 def DeleteBuilder {
-	/// Creates an empty DELETE builder.
+	/// Creates an empty DELETE builder (zero heap allocations until clauses are added).
 	pub fun New() -> DeleteBuilder {
 		DeleteBuilder{
 			table: ""
-			wheres: []
+			wheres: .None
 			allowFullTable: false
-			returning: []
+			returning: .None
 		}
 	}
 
@@ -367,7 +443,7 @@ def DeleteBuilder {
 	/// Appends a WHERE condition (multiple calls are combined with `AND`).
 	pub fun Where(self, cond: Cond) -> DeleteBuilder {
 		var b = self
-		b.wheres = AppendOne[Cond](self.wheres, cond)
+		b.wheres = AppendOneOpt[Cond](self.wheres, cond)
 		b
 	}
 
@@ -411,7 +487,11 @@ def DeleteBuilder {
 	/// Adds a `RETURNING` column list.
 	pub fun Returning(self, columns: List[String]) -> DeleteBuilder {
 		var b = self
-		b.returning = CloneList[String](columns)
+		b.returning = if columns.Len() == 0 {
+			.None
+		} else {
+			.Some(CloneList[String](columns))
+		}
 		b
 	}
 
@@ -425,22 +505,27 @@ def DeleteBuilder {
 		if self.table.Len() == 0 {
 			return .Err(SqlBuilderError.EmptyQuery("sql-builder: DELETE requires Table(name)"))
 		}
-		try CheckColumnBudget(self.returning.Len(), limits)
-		if self.wheres.Len() == 0 && !self.allowFullTable {
+		let whereLen = OptListLen[Cond](self.wheres)
+		try CheckColumnBudget(OptListLen[String](self.returning), limits)
+		if whereLen == 0 && !self.allowFullTable {
 			return .Err(SqlBuilderError.UnsafeUpdateWithoutWhere("sql-builder: DELETE without WHERE rejected (use Where(...) or explicit AllowFullTable()/UnsafeDeleteWithoutWhere())"))
 		}
 
 		let sb = StringBuilder.WithCapacity(160)
-		let params = List[SqlParam].WithCapacity(8 + self.wheres.Len() * 2)
+		let params = List[SqlParam].WithCapacity(whereLen * 2 + 4)
 		sb.Append("DELETE FROM ")
 		try AppendIdent(sb, dialect, self.table)
-		if self.wheres.Len() > 0 {
-			sb.Append(" WHERE ")
-			try AppendCondList(sb, params, dialect, limits, 0, self.wheres)
+		if let .Some(wheres) = self.wheres {
+			if wheres.Len() > 0 {
+				sb.Append(" WHERE ")
+				try AppendCondList(sb, params, dialect, limits, 0, wheres)
+			}
 		}
-		if self.returning.Len() > 0 {
-			sb.Append(" RETURNING ")
-			try AppendColumnList(sb, dialect, self.returning)
+		if let .Some(ret) = self.returning {
+			if ret.Len() > 0 {
+				sb.Append(" RETURNING ")
+				try AppendColumnList(sb, dialect, ret)
+			}
 		}
 		try CheckSqlBytes(sb, limits)
 		.Ok(BuiltSql{ sql: sb.Build(); params: params })
