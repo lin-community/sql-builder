@@ -164,7 +164,8 @@ def SelectBuilder {
 
 	/// Renders the query for `dialect` with explicit `limits`.
 	pub fun BuildWith(self, dialect: Dialect, limits: SqlLimits) -> BuiltSql ! SqlBuilderError {
-		let estimated = 192 + self.columns.Len() * 16 + self.joins.Len() * 48 + self.wheres.Len() * 40 + self.groupBy.Len() * 16 + self.havings.Len() * 40 + self.orders.Len() * 20
+		let estimated = 192 + self.columns.Len() * 16 + self.joins.Len() * 48 + self.wheres.Len() * 40 +
+			self.groupBy.Len() * 16 + self.havings.Len() * 40 + self.orders.Len() * 20
 		var sqlCap = estimated
 		let maxCap = limits.maxSqlBytes + 64
 		if maxCap > 64 && sqlCap > maxCap {
@@ -219,7 +220,14 @@ fun AppendColumnList(sb: StringBuilder, dialect: Dialect, columns: List[String])
 ///
 /// `depth` is the current subquery nesting depth; nested builders invoked through
 /// `Cond.Subquery` / `Cond.Exists` / `Cond.InSubquery` / `Cond.NotInSubquery` increment it.
-fun AppendSelectInto(sb: StringBuilder, params: List[SqlParam], dialect: Dialect, limits: SqlLimits, builder: SelectBuilder, depth: I64) -> Unit ! SqlBuilderError {
+fun AppendSelectInto(
+	sb: StringBuilder,
+	params: List[SqlParam],
+	dialect: Dialect,
+	limits: SqlLimits,
+	builder: SelectBuilder,
+	depth: I64,
+) -> Unit ! SqlBuilderError {
 	if builder.table.Len() == 0 {
 		return .Err(SqlBuilderError.EmptyQuery("sql-builder: SELECT requires From(table)"))
 	}

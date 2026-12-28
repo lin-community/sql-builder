@@ -172,7 +172,14 @@ def Expr {
 }
 
 /// Renders a list of conditions joined by `AND` into `sb`.
-fun AppendCondList(sb: StringBuilder, params: List[SqlParam], dialect: Dialect, limits: SqlLimits, depth: I64, conds: List[Cond]) -> Unit ! SqlBuilderError {
+fun AppendCondList(
+	sb: StringBuilder,
+	params: List[SqlParam],
+	dialect: Dialect,
+	limits: SqlLimits,
+	depth: I64,
+	conds: List[Cond],
+) -> Unit ! SqlBuilderError {
 	var i: I64 = 0
 	for i < conds.Len() {
 		if i > 0 {
@@ -185,7 +192,14 @@ fun AppendCondList(sb: StringBuilder, params: List[SqlParam], dialect: Dialect, 
 }
 
 /// Renders `cond` into `sb`, appending values to `params`, enforcing SQL limits and subquery depth.
-fun AppendCond(sb: StringBuilder, params: List[SqlParam], dialect: Dialect, limits: SqlLimits, depth: I64, cond: Cond) -> Unit ! SqlBuilderError {
+fun AppendCond(
+	sb: StringBuilder,
+	params: List[SqlParam],
+	dialect: Dialect,
+	limits: SqlLimits,
+	depth: I64,
+	cond: Cond,
+) -> Unit ! SqlBuilderError {
 	match cond {
 		.Eq(col, value) => {
 			try AppendIdent(sb, dialect, col)

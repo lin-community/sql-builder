@@ -42,8 +42,12 @@ def AppliedMigration: Eq {
 
 def AppliedMigration: Ord {
 	pub fun Cmp(self, other: AppliedMigration) -> Ordering {
-		if self.version < other.version { return .Less }
-		if self.version > other.version { return .Greater }
+		if self.version < other.version {
+			return .Less
+		}
+		if self.version > other.version {
+			return .Greater
+		}
 		.Equal
 	}
 }
@@ -95,7 +99,9 @@ fun SortMigrationsAsc(items: List[Migration]) -> List[Migration] {
 		let cur = out[i]
 		var j: I64 = i - 1
 		for j >= 0 {
-			if out[j].version <= cur.version { break }
+			if out[j].version <= cur.version {
+				break
+			}
 			out.Set(j + 1, out[j])
 			j -= 1
 		}
@@ -118,8 +124,14 @@ fun SortAppliedByVersion(items: List[AppliedMigration], descending: Bool) -> Lis
 		let cur = out[i]
 		var j: I64 = i - 1
 		for j >= 0 {
-			let shouldShift = if descending { out[j].version < cur.version } else { out[j].version > cur.version }
-			if !shouldShift { break }
+			let shouldShift = if descending {
+				out[j].version < cur.version
+			} else {
+				out[j].version > cur.version
+			}
+			if !shouldShift {
+				break
+			}
 			out.Set(j + 1, out[j])
 			j -= 1
 		}
@@ -147,7 +159,9 @@ fun FindMigration(sorted: List[Migration], version: I64) -> ?Migration {
 	for lo <= hi {
 		let mid = lo + (hi - lo) / 2
 		let v = sorted[mid].version
-		if v == version { return .Some(sorted[mid]) }
+		if v == version {
+			return .Some(sorted[mid])
+		}
 		if v < version {
 			lo = mid + 1
 		} else {
@@ -201,13 +215,20 @@ pub fun PlanUp(migrations: List[Migration], applied: List[AppliedMigration]) -> 
 }
 
 /// Alias of `PlanUp` for callers that prefer an explicit planner name.
-pub fun MigrationPlan(migrations: List[Migration], applied: List[AppliedMigration]) -> List[Migration] ! SqlBuilderError {
+pub fun MigrationPlan(
+	migrations: List[Migration],
+	applied: List[AppliedMigration],
+) -> List[Migration] ! SqlBuilderError {
 	PlanUp(migrations, applied)
 }
 
 /// Builds the deterministic rollback plan: the most recently applied migrations in descending
 /// version order, up to `steps`, after validating duplicates and checksums.
-pub fun PlanDown(migrations: List[Migration], applied: List[AppliedMigration], steps: I64) -> List[Migration] ! SqlBuilderError {
+pub fun PlanDown(
+	migrations: List[Migration],
+	applied: List[AppliedMigration],
+	steps: I64,
+) -> List[Migration] ! SqlBuilderError {
 	if steps < 0 {
 		return .Err(SqlBuilderError.LimitExceeded("sql-builder: rollback steps must be non-negative"))
 	}
@@ -218,7 +239,11 @@ pub fun PlanDown(migrations: List[Migration], applied: List[AppliedMigration], s
 		return .Ok(empty)
 	}
 	let descApplied = SortAppliedByVersion(applied, true)
-	let take = if steps < descApplied.Len() { steps } else { descApplied.Len() }
+	let take = if steps < descApplied.Len() {
+		steps
+	} else {
+		descApplied.Len()
+	}
 	let out = List[Migration].WithCapacity(take)
 	var i: I64 = 0
 	for i < take {

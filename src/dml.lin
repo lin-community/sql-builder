@@ -112,7 +112,11 @@ def InsertBuilder {
 		try CheckColumnBudget(self.returning.Len(), limits)
 
 		let columnCount = self.columns.Len()
-		let width = if columnCount == 0 { self.rows[0].Len() } else { columnCount }
+		let width = if columnCount == 0 {
+			self.rows[0].Len()
+		} else {
+			columnCount
+		}
 		if width == 0 {
 			return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT rows must contain at least one value"))
 		}
@@ -139,7 +143,8 @@ def InsertBuilder {
 		}
 		let sb = StringBuilder.WithCapacity(sqlCap)
 		let params = List[SqlParam].WithCapacity(totalParams)
-		let useInsertIgnore = self.conflictDoNothing && (match dialect {
+		let useInsertIgnore = self.conflictDoNothing &&
+			(match dialect {
 			.Mysql => true
 			_ => false
 		})

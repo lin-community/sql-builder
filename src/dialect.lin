@@ -256,7 +256,13 @@ fun AppendOne[T](items: List[T], val: T) -> List[T] {
 }
 
 /// Appends `param` to `params` and its dialect placeholder to `sb`, enforcing `limits.maxParams`.
-fun AppendBoundParam(sb: StringBuilder, params: List[SqlParam], dialect: Dialect, limits: SqlLimits, param: SqlParam) -> Unit ! SqlBuilderError {
+fun AppendBoundParam(
+	sb: StringBuilder,
+	params: List[SqlParam],
+	dialect: Dialect,
+	limits: SqlLimits,
+	param: SqlParam,
+) -> Unit ! SqlBuilderError {
 	if params.Len() >= limits.maxParams {
 		return .Err(SqlBuilderError.LimitExceeded("sql-builder: parameter limit exceeded (max " + limits.maxParams.ToString() + ")"))
 	}
