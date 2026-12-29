@@ -19,8 +19,8 @@ pub struct InsertBuilder {
 	columns: ?List[String]
 	rows: ?List[List[SqlParam]]
 	conflictDoNothing: Bool
-	conflictCols: ?List[String]
-	conflictSets: ?List[SetClause]
+	conflictCols: ?List[String] = .None
+	conflictSets: ?List[SetClause] = .None
 	returning: ?List[String]
 }
 

@@ -1,7 +1,7 @@
 //! Fluent, immutable `SelectBuilder` rendering parameterized SELECT queries for all dialects.
 
 pub struct SelectBuilder {
-	ctes: ?List[CteClause]
+	ctes: ?List[CteClause] = .None
 	table: String
 	columns: ?List[String]
 	distinct: Bool
