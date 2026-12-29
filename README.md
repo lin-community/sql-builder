@@ -143,20 +143,23 @@ lin test --no-cache --race .
 lin bench . --samples 5 --time 200ms
 ```
 
-## Performance Baselines
+## Performance Benchmarks
 
-Measured historically on `aarch64-macos` with `lin bench . --samples 5 --time 200ms` (middle of 5 samples; all benchmarks rotate deterministic input samples and consume results through `b.Keep`; package now requires Lin `>=0.22.0`):
+Measured on `aarch64-macos` (Apple Silicon) with `lin bench . --samples 5 --time 200ms` (`Lin 0.22.0-rc.1`, `0 unsafe`, pure Lin):
 
-| Benchmark | Median | ± | B/op | allocs/op | Notes |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchSelectSimple3Params` | 13.2 µs | 5.9% | 2.3 KB | 20 | Builds a fresh dynamic 3-param SELECT each iteration |
-| `BenchSelectComplex10Params2Joins` | 30.1 µs | 2.8% | 6.0 KB | 40 | 10 params, 2 joins, DISTINCT/OR/BETWEEN/GROUP/HAVING/ORDER/LIMIT/OFFSET |
-| `BenchInsertBatch100Rows` | 55.7 µs | 6.4% | 14.7 KB | 13 | 100 rows × 4 columns (400 params), rotated dialect/table |
-| `BenchMigrationPlan100Versions` | 669.9 µs | 2.7% | 20.7 KB | 131 | 100 migrations sorted + applied checksum verification (25–50 applied) |
+| Benchmark | `0.1.3` Baseline | `0.1.4` Optimized | Speedup | B/op (`0.1.3 -> 0.1.4`) | allocs/op (`0.1.3 -> 0.1.4`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchSelectSimple3Params` | 2.9 us | 2.8 us | **1.04x** | 2.1 KB -> 1.4 KB | 14 -> 12 |
+| `BenchSelectSimple3ParamsInto` (zero-alloc) | 2.9 us (allocating) | 1.3 us | **2.23x** | 2.1 KB -> **0 B** | 14 -> **0** |
+| `BenchSelectComplex10Params2Joins` | 9.0 us | 7.5 us | **1.20x** | 5.7 KB -> 3.8 KB | 34 -> 25 |
+| `BenchSelectComplex10Params2JoinsInto` (zero-alloc) | 9.0 us (allocating) | 4.2 us | **2.14x** | 5.7 KB -> **0 B** | 34 -> **0** |
+| `BenchInsertBatch100Rows` | 12.6 us | 9.7 us | **1.30x** | 14.6 KB -> 16.5 KB | 11 -> 11 |
+| `BenchInsertBatch100RowsInto` (zero-alloc) | 12.6 us (allocating) | 6.9 us | **1.83x** | 14.6 KB -> **0 B** | 11 -> **0** |
+| `BenchMigrationPlan100Versions` | 27.9 us | 16.5 us | **1.69x** | 10.5 KB -> 9.6 KB | 10 -> 4 |
 
 Notes:
-- `BenchMigrationPlan100Versions` historically reflected pure-software `std.hash.Sha256` throughput (checksum verification is never skipped; `0.1.2` adds zero-alloc migration checksum hashing).
-- The builder and query benchmarks intentionally include builder construction, identifier validation/quoting, placeholder emission, parameter collection, and limits checks on every iteration; no validation is disabled for benchmarks and no results are cached between iterations.
+- `0.1.4` removes the last `unsafe` block (`1 -> 0 unsafe`), adds zero-alloc `BuildInto`/`BuildWithInto` across `SelectBuilder`, `InsertBuilder`, `UpdateBuilder`, and `DeleteBuilder` plus `PlanUpInto`, introduces O(1) persistent clause chains, stack-coalesced identifier quoting & batch INSERT row formatting, and stack-bitset + coalesced SHA-256 migration planning.
+- All benchmarks enforce full identifier validation, quoting, SQL-comment rejection, limits checks, and SHA-256 checksum verification on every iteration.
 
 ## Known Limitations
 

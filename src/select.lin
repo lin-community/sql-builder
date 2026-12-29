@@ -1,44 +1,32 @@
 //! Fluent, immutable `SelectBuilder` rendering parameterized SELECT queries for all dialects.
 
 pub struct SelectBuilder {
-	ctes: ?List[CteClause] = .None
-	table: String
-	columns: ?List[String]
-	distinct: Bool
-	joins: ?List[JoinClause]
-	wheres: ?List[Cond]
-	groupBy: ?List[String]
-	havings: ?List[Cond]
-	orders: ?List[OrderBy]
-	limit: ?I64
-	offset: ?I64
-	forUpdate: Bool
+	ctes: ?^CteNode = .None
+	table: String = ""
+	columns: ?List[String] = .None
+	distinct: Bool = false
+	joins: ?^JoinNode = .None
+	wheres: ?^CondNode = .None
+	groupBy: ?List[String] = .None
+	havings: ?^CondNode = .None
+	orders: ?^OrderNode = .None
+	limit: ?I64 = .None
+	offset: ?I64 = .None
+	forUpdate: Bool = false
 }
 
 /// Builder for a single deterministic `SELECT` statement.
 def SelectBuilder {
 	/// Creates an empty SELECT builder (zero heap allocations until clauses are added).
 	pub fun New() -> SelectBuilder {
-		SelectBuilder{
-			ctes: .None
-			table: ""
-			columns: .None
-			distinct: false
-			joins: .None
-			wheres: .None
-			groupBy: .None
-			havings: .None
-			orders: .None
-			limit: .None
-			offset: .None
-			forUpdate: false
-		}
+		SelectBuilder{}
 	}
 
 	/// Appends a Common Table Expression (`WITH <name> AS (<query>)`).
 	pub fun With(self, name: String, query: SelectBuilder) -> SelectBuilder {
 		var b = self
-		b.ctes = AppendOneOpt[CteClause](self.ctes, CteClause.New(name, query))
+		let nextLen = CteChainLen(self.ctes) + 1
+		b.ctes = .Some(box CteNode{ cte: CteClause.New(name, query); prev: self.ctes; len: nextLen })
 		b
 	}
 
@@ -82,14 +70,16 @@ def SelectBuilder {
 	/// Appends a pre-built `JoinClause`.
 	pub fun JoinClause(self, clause: JoinClause) -> SelectBuilder {
 		var b = self
-		b.joins = AppendOneOpt[JoinClause](self.joins, clause)
+		let nextLen = JoinChainLen(self.joins) + 1
+		b.joins = .Some(box JoinNode{ clause: clause; prev: self.joins; len: nextLen })
 		b
 	}
 
 	/// Appends a WHERE condition (multiple calls are combined with `AND`).
 	pub fun Where(self, cond: Cond) -> SelectBuilder {
 		var b = self
-		b.wheres = AppendOneOpt[Cond](self.wheres, cond)
+		let nextLen = CondChainLen(self.wheres) + 1
+		b.wheres = .Some(box CondNode{ cond: cond; prev: self.wheres; len: nextLen })
 		b
 	}
 
@@ -132,14 +122,16 @@ def SelectBuilder {
 	/// Appends a HAVING condition (multiple calls are combined with `AND`).
 	pub fun Having(self, cond: Cond) -> SelectBuilder {
 		var b = self
-		b.havings = AppendOneOpt[Cond](self.havings, cond)
+		let nextLen = CondChainLen(self.havings) + 1
+		b.havings = .Some(box CondNode{ cond: cond; prev: self.havings; len: nextLen })
 		b
 	}
 
 	/// Appends an ORDER BY item.
 	pub fun OrderBy(self, order: OrderBy) -> SelectBuilder {
 		var b = self
-		b.orders = AppendOneOpt[OrderBy](self.orders, order)
+		let nextLen = OrderChainLen(self.orders) + 1
+		b.orders = .Some(box OrderNode{ order: order; prev: self.orders; len: nextLen })
 		b
 	}
 
@@ -180,6 +172,26 @@ def SelectBuilder {
 		b
 	}
 
+	/// Renders the query into caller-owned reusable `outSql` and `outParams` buffers with default `SqlLimits`.
+	pub fun BuildInto(self, dialect: Dialect, outSql: List[U8], outParams: List[SqlParam]) -> Unit ! SqlBuilderError {
+		self.BuildWithInto(dialect, SqlLimits.Default(), outSql, outParams)
+	}
+
+	/// Renders the query into caller-owned reusable `outSql` and `outParams` buffers with explicit `limits`.
+	pub fun BuildWithInto(
+		self,
+		dialect: Dialect,
+		limits: SqlLimits,
+		outSql: List[U8],
+		outParams: List[SqlParam],
+	) -> Unit ! SqlBuilderError {
+		outSql.Clear()
+		outParams.Clear()
+		try AppendSelectInto(outSql, outParams, dialect, limits, self, 0)
+		try CheckSqlBytes(outSql, limits)
+		.Ok(.())
+	}
+
 	/// Renders the query for `dialect` with default `SqlLimits`.
 	pub fun Build(self, dialect: Dialect) -> BuiltSql ! SqlBuilderError {
 		self.BuildWith(dialect, SqlLimits.Default())
@@ -188,12 +200,12 @@ def SelectBuilder {
 	/// Renders the query for `dialect` with explicit `limits`.
 	pub fun BuildWith(self, dialect: Dialect, limits: SqlLimits) -> BuiltSql ! SqlBuilderError {
 		let colLen = OptListLen[String](self.columns)
-		let joinLen = OptListLen[JoinClause](self.joins)
-		let whereLen = OptListLen[Cond](self.wheres)
+		let joinLen = JoinChainLen(self.joins)
+		let whereLen = CondChainLen(self.wheres)
 		let groupLen = OptListLen[String](self.groupBy)
-		let havingLen = OptListLen[Cond](self.havings)
-		let orderLen = OptListLen[OrderBy](self.orders)
-		let estimated = 192 + colLen * 16 + joinLen * 48 + whereLen * 40 + groupLen * 16 + havingLen * 40 +
+		let havingLen = CondChainLen(self.havings)
+		let orderLen = OrderChainLen(self.orders)
+		let estimated = 128 + colLen * 16 + joinLen * 48 + whereLen * 36 + groupLen * 16 + havingLen * 36 +
 			orderLen * 20
 		var sqlCap = estimated
 		let maxCap = limits.maxSqlBytes + 64
@@ -203,44 +215,136 @@ def SelectBuilder {
 		if sqlCap < 64 {
 			sqlCap = 64
 		}
-		var paramCap = 8 + whereLen * 2 + havingLen * 2
+		var paramCap = 4 + whereLen * 2 + havingLen * 2
 		if paramCap > limits.maxParams + 1 {
 			paramCap = limits.maxParams + 1
 		}
-		let sb = StringBuilder.WithCapacity(sqlCap)
+		let outSql = List[U8].WithCapacity(sqlCap)
 		let params = List[SqlParam].WithCapacity(paramCap)
-		try AppendSelectInto(sb, params, dialect, limits, self, 0)
-		try CheckSqlBytes(sb, limits)
-		.Ok(BuiltSql{ sql: sb.Build(); params: params })
+		try AppendSelectInto(outSql, params, dialect, limits, self, 0)
+		try CheckSqlBytes(outSql, limits)
+		.Ok(BuiltSql{ sql: String.FromBytes(outSql.AsSlice()); params: params })
 	}
 }
 
-fun AppendColumnRef(sb: StringBuilder, dialect: Dialect, name: String) -> Unit ! SqlBuilderError {
+fun AppendColumnRef(outSql: List[U8], dialect: Dialect, name: String) -> Unit ! SqlBuilderError {
 	let bytes = name.Bytes()
 	let n = bytes.Len()
 	if n == 1 && bytes[0] == b'*' {
-		sb.AppendByte(b'*')
+		outSql.Push(b'*')
 		return .Ok(.())
 	}
 	if n >= 2 && bytes[n - 2] == b'.' && bytes[n - 1] == b'*' {
-		try AppendIdentBytes(sb, dialect, bytes[0..n - 2])
-		sb.Append(".*")
+		try AppendIdentBytes(outSql, dialect, bytes[0..n - 2])
+		outSql.AppendSlice(b".*")
 		return .Ok(.())
 	}
-	try AppendIdentBytes(sb, dialect, bytes)
+	try AppendIdentBytes(outSql, dialect, bytes)
 	.Ok(.())
 }
 
 /// Renders a comma-separated list of quoted column references.
-fun AppendColumnList(sb: StringBuilder, dialect: Dialect, columns: List[String]) -> Unit ! SqlBuilderError {
+fun AppendColumnList(outSql: List[U8], dialect: Dialect, columns: List[String]) -> Unit ! SqlBuilderError {
 	var i: I64 = 0
 	let n = columns.Len()
 	for i < n {
 		if i > 0 {
-			sb.Append(", ")
+			outSql.AppendSlice(b", ")
 		}
-		try AppendColumnRef(sb, dialect, columns[i])
+		try AppendColumnRef(outSql, dialect, columns[i])
 		i += 1
+	}
+	.Ok(.())
+}
+
+fun AppendCteChain(
+	outSql: List[U8],
+	params: List[SqlParam],
+	dialect: Dialect,
+	limits: SqlLimits,
+	depth: I64,
+	node: ^CteNode,
+) -> Unit ! SqlBuilderError {
+	if let .Some(prev) = node.prev {
+		try AppendCteChain(outSql, params, dialect, limits, depth, prev)
+		outSql.AppendSlice(b", ")
+	}
+	try AppendIdent(outSql, dialect, node.cte.name)
+	outSql.AppendSlice(b" AS (")
+	try AppendSelectInto(outSql, params, dialect, limits, node.cte.query, depth + 1)
+	outSql.Push(b')')
+	.Ok(.())
+}
+
+fun AppendJoinChain(outSql: List[U8], dialect: Dialect, node: ^JoinNode) -> Unit ! SqlBuilderError {
+	if let .Some(prev) = node.prev {
+		try AppendJoinChain(outSql, dialect, prev)
+	}
+	let j = node.clause
+	match j.kind {
+		.Inner => outSql.AppendSlice(b" INNER JOIN ")
+		.Left => outSql.AppendSlice(b" LEFT JOIN ")
+		.Right => outSql.AppendSlice(b" RIGHT JOIN ")
+		.Full => outSql.AppendSlice(b" FULL OUTER JOIN ")
+		.Cross => outSql.AppendSlice(b" CROSS JOIN ")
+	}
+	try AppendIdent(outSql, dialect, j.table)
+	let isCross = match j.kind {
+		.Cross => true
+		_ => false
+	}
+	if !isCross {
+		outSql.AppendSlice(b" ON ")
+		try AppendIdent(outSql, dialect, j.left)
+		outSql.AppendSlice(b" = ")
+		try AppendIdent(outSql, dialect, j.right)
+	}
+	.Ok(.())
+}
+
+fun AppendOrderChainRec(outSql: List[U8], dialect: Dialect, node: ^OrderNode) -> Unit ! SqlBuilderError {
+	if let .Some(prev) = node.prev {
+		try AppendOrderChainRec(outSql, dialect, prev)
+		outSql.AppendSlice(b", ")
+	}
+	try AppendIdent(outSql, dialect, node.order.column)
+	if node.order.descending {
+		outSql.AppendSlice(b" DESC")
+	} else {
+		outSql.AppendSlice(b" ASC")
+	}
+	.Ok(.())
+}
+
+fun AppendOrderChain(outSql: List[U8], dialect: Dialect, head: ^OrderNode) -> Unit ! SqlBuilderError {
+	if head.len <= 32 {
+		return AppendOrderChainRec(outSql, dialect, head)
+	}
+	let items = List[OrderBy].WithCapacity(head.len)
+	var cur: ?^OrderNode = .Some(head)
+	for true {
+		match cur {
+			.None => break
+			.Some(n) => {
+				items.Push(n.order)
+				cur = n.prev
+			}
+		}
+	}
+	var i = items.Len() - 1
+	var first = true
+	for i >= 0 {
+		if !first {
+			outSql.AppendSlice(b", ")
+		}
+		first = false
+		try AppendIdent(outSql, dialect, items[i].column)
+		if items[i].descending {
+			outSql.AppendSlice(b" DESC")
+		} else {
+			outSql.AppendSlice(b" ASC")
+		}
+		i -= 1
 	}
 	.Ok(.())
 }
@@ -250,7 +354,7 @@ fun AppendColumnList(sb: StringBuilder, dialect: Dialect, columns: List[String])
 /// `depth` is the current subquery nesting depth; nested builders invoked through
 /// `Cond.Subquery` / `Cond.Exists` / `Cond.InSubquery` / `Cond.NotInSubquery` increment it.
 fun AppendSelectInto(
-	sb: StringBuilder,
+	outSql: List[U8],
 	params: List[SqlParam],
 	dialect: Dialect,
 	limits: SqlLimits,
@@ -262,8 +366,8 @@ fun AppendSelectInto(
 	}
 	let colLen = OptListLen[String](builder.columns)
 	let groupLen = OptListLen[String](builder.groupBy)
-	let orderLen = OptListLen[OrderBy](builder.orders)
-	let joinLen = OptListLen[JoinClause](builder.joins)
+	let orderLen = OrderChainLen(builder.orders)
+	let joinLen = JoinChainLen(builder.joins)
 	try CheckColumnBudget(colLen, limits)
 	try CheckColumnBudget(groupLen, limits)
 	try CheckColumnBudget(orderLen, limits)
@@ -271,140 +375,87 @@ fun AppendSelectInto(
 		return .Err(SqlBuilderError.LimitExceeded("sql-builder: join limit exceeded (max " + limits.maxJoins.ToString() + ")"))
 	}
 
-	let cteLen = OptListLen[CteClause](builder.ctes)
+	let cteLen = CteChainLen(builder.ctes)
 	if cteLen > limits.maxJoins {
 		return .Err(SqlBuilderError.LimitExceeded("sql-builder: CTE limit exceeded (max " + limits.maxJoins.ToString() + ")"))
 	}
 	if let .Some(ctes) = builder.ctes {
-		if ctes.Len() > 0 {
-			if depth + 1 > limits.maxSubqueryDepth {
-				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
-			}
-			sb.Append("WITH ")
-			var ci: I64 = 0
-			let cn = ctes.Len()
-			for ci < cn {
-				if ci > 0 {
-					sb.Append(", ")
-				}
-				let cte = ctes[ci]
-				try AppendIdent(sb, dialect, cte.name)
-				sb.Append(" AS (")
-				try AppendSelectInto(sb, params, dialect, limits, cte.query, depth + 1)
-				sb.AppendByte(b')')
-				ci += 1
-			}
-			sb.AppendByte(b' ')
+		if depth + 1 > limits.maxSubqueryDepth {
+			return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
 		}
+		outSql.AppendSlice(b"WITH ")
+		try AppendCteChain(outSql, params, dialect, limits, depth, ctes)
+		outSql.Push(b' ')
 	}
 
-	sb.Append("SELECT ")
+	outSql.AppendSlice(b"SELECT ")
 	if builder.distinct {
-		sb.Append("DISTINCT ")
+		outSql.AppendSlice(b"DISTINCT ")
 	}
 	match builder.columns {
-		.None => sb.AppendByte(b'*')
+		.None => outSql.Push(b'*')
 		.Some(cols) => {
 			if cols.Len() == 0 {
-				sb.AppendByte(b'*')
+				outSql.Push(b'*')
 			} else {
-				try AppendColumnList(sb, dialect, cols)
+				try AppendColumnList(outSql, dialect, cols)
 			}
 		}
 	}
-	sb.Append(" FROM ")
-	try AppendIdent(sb, dialect, builder.table)
+	outSql.AppendSlice(b" FROM ")
+	try AppendIdent(outSql, dialect, builder.table)
 
 	if let .Some(joins) = builder.joins {
-		var ji: I64 = 0
-		let jn = joins.Len()
-		for ji < jn {
-			let j = joins[ji]
-			sb.AppendByte(b' ')
-			sb.Append(j.kind.ToString())
-			sb.AppendByte(b' ')
-			try AppendIdent(sb, dialect, j.table)
-			let isCross = match j.kind {
-				.Cross => true
-				_ => false
-			}
-			if !isCross {
-				sb.Append(" ON ")
-				try AppendIdent(sb, dialect, j.left)
-				sb.Append(" = ")
-				try AppendIdent(sb, dialect, j.right)
-			}
-			ji += 1
-		}
+		try AppendJoinChain(outSql, dialect, joins)
 	}
 
 	if let .Some(wheres) = builder.wheres {
-		if wheres.Len() > 0 {
-			sb.Append(" WHERE ")
-			try AppendCondList(sb, params, dialect, limits, depth, wheres)
-		}
+		outSql.AppendSlice(b" WHERE ")
+		try AppendCondChain(outSql, params, dialect, limits, depth, wheres)
 	}
 
 	if let .Some(groupBy) = builder.groupBy {
 		if groupBy.Len() > 0 {
-			sb.Append(" GROUP BY ")
+			outSql.AppendSlice(b" GROUP BY ")
 			var gi: I64 = 0
 			let gn = groupBy.Len()
 			for gi < gn {
 				if gi > 0 {
-					sb.Append(", ")
+					outSql.AppendSlice(b", ")
 				}
-				try AppendIdent(sb, dialect, groupBy[gi])
+				try AppendIdent(outSql, dialect, groupBy[gi])
 				gi += 1
 			}
 		}
 	}
 
 	if let .Some(havings) = builder.havings {
-		if havings.Len() > 0 {
-			sb.Append(" HAVING ")
-			try AppendCondList(sb, params, dialect, limits, depth, havings)
-		}
+		outSql.AppendSlice(b" HAVING ")
+		try AppendCondChain(outSql, params, dialect, limits, depth, havings)
 	}
 
 	if let .Some(orders) = builder.orders {
-		if orders.Len() > 0 {
-			sb.Append(" ORDER BY ")
-			var oi: I64 = 0
-			let on = orders.Len()
-			for oi < on {
-				if oi > 0 {
-					sb.Append(", ")
-				}
-				let order = orders[oi]
-				try AppendIdent(sb, dialect, order.column)
-				if order.descending {
-					sb.Append(" DESC")
-				} else {
-					sb.Append(" ASC")
-				}
-				oi += 1
-			}
-		}
+		outSql.AppendSlice(b" ORDER BY ")
+		try AppendOrderChain(outSql, dialect, orders)
 	}
 
 	if let .Some(limit) = builder.limit {
 		if limit < 0 {
 			return .Err(SqlBuilderError.LimitExceeded("sql-builder: LIMIT must be non-negative"))
 		}
-		sb.Append(" LIMIT ")
-		sb.AppendI64(limit)
+		outSql.AppendSlice(b" LIMIT ")
+		AppendNonNegI64Bytes(outSql, limit)
 	}
 	if let .Some(offset) = builder.offset {
 		if offset < 0 {
 			return .Err(SqlBuilderError.LimitExceeded("sql-builder: OFFSET must be non-negative"))
 		}
-		sb.Append(" OFFSET ")
-		sb.AppendI64(offset)
+		outSql.AppendSlice(b" OFFSET ")
+		AppendNonNegI64Bytes(outSql, offset)
 	}
 	if builder.forUpdate {
-		sb.Append(" FOR UPDATE")
+		outSql.AppendSlice(b" FOR UPDATE")
 	}
-	try CheckSqlBytes(sb, limits)
+	try CheckSqlBytes(outSql, limits)
 	.Ok(.())
 }

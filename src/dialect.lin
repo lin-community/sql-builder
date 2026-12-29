@@ -40,30 +40,45 @@ def Dialect {
 	}
 }
 
-/// Appends the placeholder token for parameter `index` (1-based) directly into `sb`.
-fun AppendPlaceholder(sb: StringBuilder, dialect: Dialect, index: I64) {
+/// Appends decimal digits of a non-negative 64-bit integer directly into `out`.
+fun AppendNonNegI64Bytes(out: List[U8], value: I64) {
+	if value < 10 {
+		out.Push((b'0' as I64 + value) as U8)
+		return
+	}
+	if value < 100 {
+		let tens = value / 10
+		out.Push((b'0' as I64 + tens) as U8)
+		out.Push((b'0' as I64 + (value - tens * 10)) as U8)
+		return
+	}
+	if value < 1000 {
+		let hundreds = value / 100
+		let rem = value - hundreds * 100
+		let tens = rem / 10
+		out.Push((b'0' as I64 + hundreds) as U8)
+		out.Push((b'0' as I64 + tens) as U8)
+		out.Push((b'0' as I64 + (rem - tens * 10)) as U8)
+		return
+	}
+	let s = value.ToString()
+	out.AppendSlice(s.Bytes())
+}
+
+/// Appends the placeholder token for parameter `index` (1-based) directly into `out`.
+@Inline
+fun AppendPlaceholderBytes(out: List[U8], dialect: Dialect, index: I64) {
 	match dialect {
 		.Postgres => {
-			sb.AppendByte(b'$')
-			if index >= 0 && index < 10 {
-				sb.AppendByte((b'0' as I64 + index) as U8)
-			} else if index >= 10 && index < 100 {
-				let tens = index / 10
-				sb.AppendByte((b'0' as I64 + tens) as U8)
-				sb.AppendByte((b'0' as I64 + (index - tens * 10)) as U8)
-			} else if index >= 100 && index < 1000 {
-				let hundreds = index / 100
-				let rem = index - hundreds * 100
-				let tens = rem / 10
-				sb.AppendByte((b'0' as I64 + hundreds) as U8)
-				sb.AppendByte((b'0' as I64 + tens) as U8)
-				sb.AppendByte((b'0' as I64 + (rem - tens * 10)) as U8)
+			out.Push(b'$')
+			if index >= 0 {
+				AppendNonNegI64Bytes(out, index)
 			} else {
-				sb.AppendI64(index)
+				out.AppendSlice(index.ToString().Bytes())
 			}
 		}
-		.Mysql => sb.AppendByte(b'?')
-		.Sqlite => sb.AppendByte(b'?')
+		.Mysql => out.Push(b'?')
+		.Sqlite => out.Push(b'?')
 	}
 }
 
@@ -71,110 +86,196 @@ fun AppendPlaceholder(sb: StringBuilder, dialect: Dialect, index: I64) {
 ///
 /// PostgreSQL renders `$1`, `$2`, ...; MySQL and SQLite render `?`.
 pub fun Placeholder(dialect: Dialect, index: I64) -> String {
-	let sb = StringBuilder.WithCapacity(8)
-	AppendPlaceholder(sb, dialect, index)
-	sb.Build()
+	match dialect {
+		.Mysql | .Sqlite => "?"
+		.Postgres => {
+			let buf = List[U8].WithCapacity(8)
+			AppendPlaceholderBytes(buf, dialect, index)
+			String.FromBytes(buf.AsSlice())
+		}
+	}
 }
 
-/// Validates and appends a dialect-quoted identifier from raw UTF-8 `bytes` directly into `sb`
-/// in a single pinned pass, bulk-copying segments when no embedded quote characters are present.
-fun AppendIdentBytes(sb: StringBuilder, dialect: Dialect, bytes: Slice[U8]) -> Unit ! SqlBuilderError {
+/// Single-pass `@NoGC` identifier validator & scanner (zero `unsafe`, zero GC pins).
+///
+/// Returns negative error codes on invalid input:
+/// - `-1`: empty
+/// - `-2`: exceeds `MAX_IDENTIFIER_BYTES`
+/// - `-3`: NUL byte
+/// - `-4`: ASCII control character
+/// - `-5`: forbidden ';'
+/// - `-6`: empty segment
+/// - `-7`: more than 2 segments
+/// - `-8`: SQL comment sequence (`--`, `/*`, `*/`)
+///
+/// On success returns `>= 0` encoded as `((dotPos + 1) << 1) | hasQuoteBit`.
+@NoGC
+fun ScanIdentBytes(bytes: Slice[U8], quote: U8) -> I64 {
 	let n = bytes.Len()
 	if n == 0 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier must not be empty"))
+		return -1
 	}
 	if n > MAX_IDENTIFIER_BYTES {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier exceeds 128 bytes"))
+		return -2
 	}
+	var dotPos: I64 = -1
+	var segLen: I64 = 0
+	var hasQuote: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		// Fast path for standard ASCII identifier bytes [a-zA-Z0-9_]: cannot be NUL, control, ';', '.', quote, or comment.
+		if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' {
+			segLen += 1
+			i += 1
+			continue
+		}
+		if b == b'.' {
+			if segLen == 0 {
+				return -6
+			}
+			if dotPos >= 0 {
+				return -7
+			}
+			dotPos = i
+			segLen = 0
+			i += 1
+			continue
+		}
+		if b == 0u8 {
+			return -3
+		}
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return -4
+		}
+		if b == b';' {
+			return -5
+		}
+		if i + 1 < n {
+			let next = bytes[i + 1]
+			if (b == b'-' && next == b'-') || (b == b'/' && next == b'*') || (b == b'*' && next == b'/') {
+				return -8
+			}
+		}
+		if quote != 0u8 && b == quote {
+			hasQuote = 1
+		}
+		segLen += 1
+		i += 1
+	}
+	if segLen == 0 {
+		return -6
+	}
+	((dotPos + 1) << 1) | hasQuote
+}
+
+fun IdentScanError(code: I64) -> SqlBuilderError {
+	if code == -1 {
+		return SqlBuilderError.InvalidIdentifier("sql-builder: identifier must not be empty")
+	}
+	if code == -2 {
+		return SqlBuilderError.InvalidIdentifier("sql-builder: identifier exceeds 128 bytes")
+	}
+	if code == -3 {
+		return SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains NUL byte")
+	}
+	if code == -4 {
+		return SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains control character")
+	}
+	if code == -5 {
+		return SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains forbidden character ';'")
+	}
+	if code == -6 {
+		return SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains an empty segment")
+	}
+	if code == -7 {
+		return SqlBuilderError.InvalidIdentifier("sql-builder: identifier supports at most 2 segments")
+	}
+	SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains SQL comment sequence")
+}
+
+/// Copies `bytes[start..end]` into `dst` starting at `off` and returns `off + (end - start)`.
+@NoGC
+fun CopyIdentSlice32(var dst: Array[U8, 32], off: I64, bytes: Slice[U8], start: I64, end: I64) -> I64 {
+	var i = start
+	var p = off
+	for i < end {
+		dst[p] = bytes[i]
+		p += 1
+		i += 1
+	}
+	p
+}
+
+/// Copies `bytes[start..end]` into `dst` starting at `off` and returns `off + (end - start)`.
+@NoGC
+fun CopyIdentSlice136(var dst: Array[U8, 136], off: I64, bytes: Slice[U8], start: I64, end: I64) -> I64 {
+	var i = start
+	var p = off
+	for i < end {
+		dst[p] = bytes[i]
+		p += 1
+		i += 1
+	}
+	p
+}
+
+/// Validates and appends a dialect-quoted identifier from raw UTF-8 `bytes` directly into `out`,
+/// coalescing quotes and segments on the stack into a single `AppendSlice` call when no embedded
+/// quote characters are present.
+fun AppendIdentBytes(out: List[U8], dialect: Dialect, bytes: Slice[U8]) -> Unit ! SqlBuilderError {
 	let quote = match dialect {
 		.Postgres => b'"'
 		.Mysql => b'`'
 		.Sqlite => b'"'
 	}
-	var dotPos: I64 = -1
-	var segLen: I64 = 0
-	var hasQuote = false
-	var errKind: I64 = 0
-	fixed (bytes) {
-		// SAFETY: `bytes` is pinned by `fixed`; `i` runs strictly in `0..n`.
-		unsafe {
-			let p = bytes.AsPtr()
-			var i: I64 = 0
-			for i < n {
-				let b = p[i]
-				if b == 0u8 {
-					errKind = 1
-					break
-				}
-				if b < 0x20u8 || b == 0x7Fu8 {
-					errKind = 2
-					break
-				}
-				if b == b';' {
-					errKind = 3
-					break
-				}
-				if i + 1 < n {
-					let next = p[i + 1]
-					if (b == b'-' && next == b'-') || (b == b'/' && next == b'*') || (b == b'*' && next == b'/') {
-						errKind = 6
-						break
-					}
-				}
-				if b == b'.' {
-					if segLen == 0 {
-						errKind = 4
-						break
-					}
-					if dotPos >= 0 {
-						errKind = 5
-						break
-					}
-					dotPos = i
-					segLen = 0
-				} else {
-					if b == quote {
-						hasQuote = true
-					}
-					segLen += 1
-				}
-				i += 1
-			}
-		}
+	let scan = ScanIdentBytes(bytes, quote)
+	if scan < 0 {
+		return .Err(IdentScanError(scan))
 	}
-	if errKind == 1 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains NUL byte"))
-	}
-	if errKind == 2 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains control character"))
-	}
-	if errKind == 3 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains forbidden character ';'"))
-	}
-	if errKind == 4 || segLen == 0 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains an empty segment"))
-	}
-	if errKind == 5 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier supports at most 2 segments"))
-	}
-	if errKind == 6 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains SQL comment sequence"))
-	}
-
+	let hasQuote = (scan & 1) != 0
+	let dotPos = (scan >> 1) - 1
+	let n = bytes.Len()
 	if !hasQuote {
-		if dotPos < 0 {
-			sb.AppendByte(quote)
-			sb.AppendSlice(bytes)
-			sb.AppendByte(quote)
-		} else {
-			sb.AppendByte(quote)
-			sb.AppendSlice(bytes[0..dotPos])
-			sb.AppendByte(quote)
-			sb.AppendByte(b'.')
-			sb.AppendByte(quote)
-			sb.AppendSlice(bytes[dotPos + 1..n])
-			sb.AppendByte(quote)
+		if n <= 26 {
+			var sbuf: Array[U8, 32] = Array.Zero()
+			var sp: I64 = 0
+			if dotPos < 0 {
+				sbuf[0] = quote
+				sp = CopyIdentSlice32(var sbuf, 1, bytes, 0, n)
+				sbuf[sp] = quote
+				sp += 1
+			} else {
+				sbuf[0] = quote
+				sp = CopyIdentSlice32(var sbuf, 1, bytes, 0, dotPos)
+				sbuf[sp] = quote
+				sbuf[sp + 1] = b'.'
+				sbuf[sp + 2] = quote
+				sp = CopyIdentSlice32(var sbuf, sp + 3, bytes, dotPos + 1, n)
+				sbuf[sp] = quote
+				sp += 1
+			}
+			out.AppendSlice(sbuf.AsSlice()[0..sp])
+			return .Ok(.())
 		}
+		var qbuf: Array[U8, 136] = Array.Zero()
+		var qp: I64 = 0
+		if dotPos < 0 {
+			qbuf[0] = quote
+			qp = CopyIdentSlice136(var qbuf, 1, bytes, 0, n)
+			qbuf[qp] = quote
+			qp += 1
+		} else {
+			qbuf[0] = quote
+			qp = CopyIdentSlice136(var qbuf, 1, bytes, 0, dotPos)
+			qbuf[qp] = quote
+			qbuf[qp + 1] = b'.'
+			qbuf[qp + 2] = quote
+			qp = CopyIdentSlice136(var qbuf, qp + 3, bytes, dotPos + 1, n)
+			qbuf[qp] = quote
+			qp += 1
+		}
+		out.AppendSlice(qbuf.AsSlice()[0..qp])
 		return .Ok(.())
 	}
 
@@ -183,95 +284,51 @@ fun AppendIdentBytes(sb: StringBuilder, dialect: Dialect, bytes: Slice[U8]) -> U
 	for i < n {
 		let b = bytes[i]
 		if b == b'.' {
-			sb.AppendByte(quote)
-			sb.AppendByte(b'.')
+			out.Push(quote)
+			out.Push(b'.')
 			inSegment = false
 		} else {
 			if !inSegment {
-				sb.AppendByte(quote)
+				out.Push(quote)
 				inSegment = true
 			}
-			sb.AppendByte(b)
+			out.Push(b)
 			if b == quote {
-				sb.AppendByte(quote)
+				out.Push(quote)
 			}
 		}
 		i += 1
 	}
 	if inSegment {
-		sb.AppendByte(quote)
+		out.Push(quote)
 	}
 	.Ok(.())
 }
 
-/// Validates and appends a dialect-quoted identifier directly into `sb`.
+/// Validates and appends a dialect-quoted identifier directly into `out`.
 ///
 /// Rejects empty names, NUL bytes, ASCII control characters, `;`, names longer than 128 bytes,
 /// empty segments (`a..b`, `.a`, `a.`), and more than two segments. Embedded quote characters are
 /// escaped SQL-standard style (`""` for PostgreSQL/SQLite, `` `` `` for MySQL).
-fun AppendIdent(sb: StringBuilder, dialect: Dialect, name: String) -> Unit ! SqlBuilderError {
-	AppendIdentBytes(sb, dialect, name.Bytes())
+@Inline
+fun AppendIdent(out: List[U8], dialect: Dialect, name: String) -> Unit ! SqlBuilderError {
+	AppendIdentBytes(out, dialect, name.Bytes())
 }
 
 /// Validates an identifier without allocating an output string.
 fun ValidateIdentBytes(bytes: Slice[U8]) -> Unit ! SqlBuilderError {
-	let n = bytes.Len()
-	if n == 0 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier must not be empty"))
-	}
-	if n > MAX_IDENTIFIER_BYTES {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier exceeds 128 bytes"))
-	}
-	var dotPos: I64 = -1
-	var segLen: I64 = 0
-	var i: I64 = 0
-	for i < n {
-		let b = bytes[i]
-		if b == 0u8 {
-			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains NUL byte"))
-		}
-		if b < 0x20u8 || b == 0x7Fu8 {
-			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains control character"))
-		}
-		if b == b';' {
-			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains forbidden character ';'"))
-		}
-		if i + 1 < n {
-			let next = bytes[i + 1]
-			if (b == b'-' && next == b'-') || (b == b'/' && next == b'*') || (b == b'*' && next == b'/') {
-				return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains SQL comment sequence"))
-			}
-		}
-		if b == b'.' {
-			if segLen == 0 {
-				return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains an empty segment"))
-			}
-			if dotPos >= 0 {
-				return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier supports at most 2 segments"))
-			}
-			dotPos = i
-			segLen = 0
-		} else {
-			segLen += 1
-		}
-		i += 1
-	}
-	if segLen == 0 {
-		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains an empty segment"))
+	let scan = ScanIdentBytes(bytes, 0u8)
+	if scan < 0 {
+		return .Err(IdentScanError(scan))
 	}
 	.Ok(.())
 }
 
 /// Validates and dialect-quotes `name` (a single identifier or `table.column`).
 pub fun QuoteIdent(dialect: Dialect, name: String) -> String ! SqlBuilderError {
-	let sb = StringBuilder.WithCapacity(name.Len() + 4)
-	try AppendIdent(sb, dialect, name)
-	.Ok(sb.Build())
-}
-
-/// Converts an identifier with dialect quoting, or returns the error message for convenience helpers.
-fun QuoteIdentChecked(dialect: Dialect, name: String) -> String ! SqlBuilderError {
-	QuoteIdent(dialect, name)
+	let buf = List[U8].WithCapacity(name.Len() + 4)
+	try AppendIdent(buf, dialect, name)
+	.Ok(String.FromBytes(buf.AsSlice()))
 }
 
 /// SQL parameter value that maps 1:1 to the workspace drivers:
@@ -391,9 +448,9 @@ fun OptListLen[T](items: ?List[T]) -> I64 {
 	}
 }
 
-/// Appends `param` to `params` and its dialect placeholder to `sb`, enforcing `limits.maxParams`.
+/// Appends `param` to `params` and its dialect placeholder to `outSql`, enforcing `limits.maxParams`.
 fun AppendBoundParam(
-	sb: StringBuilder,
+	outSql: List[U8],
 	params: List[SqlParam],
 	dialect: Dialect,
 	limits: SqlLimits,
@@ -404,7 +461,7 @@ fun AppendBoundParam(
 	}
 	let idx = params.Len() + 1
 	params.Push(param)
-	AppendPlaceholder(sb, dialect, idx)
+	AppendPlaceholderBytes(outSql, dialect, idx)
 	.Ok(.())
 }
 
@@ -420,8 +477,8 @@ fun AppendRawParams(params: List[SqlParam], rawParams: List[SqlParam], limits: S
 }
 
 /// Fails with `.LimitExceeded` if the rendered SQL exceeds `limits.maxSqlBytes`.
-fun CheckSqlBytes(sb: StringBuilder, limits: SqlLimits) -> Unit ! SqlBuilderError {
-	if sb.Len() > limits.maxSqlBytes {
+fun CheckSqlBytes(outSql: List[U8], limits: SqlLimits) -> Unit ! SqlBuilderError {
+	if outSql.Len() > limits.maxSqlBytes {
 		return .Err(SqlBuilderError.LimitExceeded("sql-builder: SQL size limit exceeded (max " + limits.maxSqlBytes.ToString() + " bytes)"))
 	}
 	.Ok(.())

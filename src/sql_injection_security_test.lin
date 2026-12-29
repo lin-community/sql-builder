@@ -430,3 +430,98 @@ fun TestSecurityComplexCteJoinSubqueryUpsertPlaceholderParity(t: ^testing.Test) 
 	let tightLimits = SqlLimits{ maxParams: 5 }
 	t.Equal(t.AssertErr(upsert.BuildWith(.Postgres, tightLimits)).kind.ToString(), "limit exceeded")
 }
+
+@Test
+fun TestReusableBuildIntoAndLargeChainAndMigrationParity(t: ^testing.Test) {
+	let outSql = List[U8].WithCapacity(256)
+	let outParams = List[SqlParam].WithCapacity(16)
+
+	// 1. SelectBuilder BuildInto parity across dialects + >32 chained WHEREs & ORDER BYs + immutability branching
+	var bigSel = SelectBuilder.New().From("events").Columns(["id", "seq"])
+	var wi: I64 = 0
+	for wi < 40 {
+		bigSel = bigSel.WhereEqInt("c" + wi.ToString(), wi)
+		wi += 1
+	}
+	let branchA = bigSel.WhereEqInt("tag", 1).OrderByAsc("id")
+	let branchB = bigSel.WhereEqInt("tag", 2).OrderByDesc("seq")
+
+	let builtBase = t.AssertOk(bigSel.Build(.Postgres))
+	let builtA = t.AssertOk(branchA.Build(.Postgres))
+	let builtB = t.AssertOk(branchB.Build(.Mysql))
+	t.Assert(!builtBase.sql.Contains("tag"), "base SelectBuilder remained immutable")
+	t.Equal(builtA.params.Len(), 41)
+	t.Equal(builtB.params.Len(), 41)
+
+	t.AssertOk(branchA.BuildInto(.Postgres, outSql, outParams))
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtA.sql, "SelectBuilder.BuildInto PG parity")
+	t.Equal(outParams.Len(), builtA.params.Len())
+
+	t.AssertOk(branchB.BuildInto(.Mysql, outSql, outParams))
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtB.sql, "SelectBuilder.BuildInto MySQL reuse parity")
+	t.Equal(outParams.Len(), builtB.params.Len())
+
+	// 2. InsertBuilder / UpdateBuilder / DeleteBuilder BuildInto parity (including >20-column INSERT fallback)
+	let wideCols = List[String].WithCapacity(24)
+	let wideRow = List[SqlParam].WithCapacity(24)
+	var ci: I64 = 0
+	for ci < 24 {
+		wideCols.Push("col_" + ci.ToString())
+		wideRow.Push(SqlParam.Int(ci))
+		ci += 1
+	}
+	let wideIns = InsertBuilder.New()
+		.Into("wide_tbl")
+		.Columns(wideCols)
+		.Value(wideRow)
+		.Value(wideRow)
+	let builtInsPg = t.AssertOk(wideIns.Build(.Postgres))
+	t.AssertOk(wideIns.BuildInto(.Postgres, outSql, outParams))
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtInsPg.sql, "InsertBuilder.BuildInto wide PG parity")
+	t.Equal(outParams.Len(), 48)
+	AssertDialectPlaceholderParity(t, .Postgres, builtInsPg, 48)
+
+	let builtInsMy = t.AssertOk(wideIns.Build(.Mysql))
+	t.AssertOk(wideIns.BuildInto(.Mysql, outSql, outParams))
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtInsMy.sql, "InsertBuilder.BuildInto wide MySQL parity")
+
+	let upd = UpdateBuilder.New()
+		.Table("events")
+		.Set("status", SqlParam.Int(2))
+		.Set("note", SqlParam.Text("ok"))
+		.WhereEqInt("id", 9)
+	let builtUpd = t.AssertOk(upd.Build(.Postgres))
+	t.AssertOk(upd.BuildInto(.Postgres, outSql, outParams))
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtUpd.sql, "UpdateBuilder.BuildInto parity")
+	t.Equal(outParams.Len(), builtUpd.params.Len())
+
+	let del = DeleteBuilder.New().From("events").WhereEqInt("id", 9).Returning(["id"])
+	let builtDel = t.AssertOk(del.Build(.Postgres))
+	t.AssertOk(del.BuildInto(.Postgres, outSql, outParams))
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtDel.sql, "DeleteBuilder.BuildInto parity")
+	t.Equal(outParams.Len(), builtDel.params.Len())
+
+	// 3. PlanUpInto + >256 migrations byte-flag path + >256-byte migration SQL checksum streaming fallback
+	let bigSql = "CREATE TABLE large_table_with_long_ddl (col_a TEXT, col_b TEXT, col_c TEXT, col_d TEXT, col_e TEXT, col_f TEXT, col_g TEXT, col_h TEXT, col_i TEXT, col_j TEXT, col_k TEXT, col_l TEXT, col_m TEXT, col_n TEXT, col_o TEXT, col_p TEXT, col_q TEXT, col_r TEXT, col_s TEXT)"
+	let migs = List[Migration].WithCapacity(270)
+	let applied = List[AppliedMigration].WithCapacity(135)
+	var v: I64 = 1
+	for v <= 270 {
+		let m = Migration.New(v, "m_" + v.ToString(), bigSql, "DROP TABLE t_" + v.ToString())
+		migs.Push(m)
+		if v <= 135 {
+			applied.Push(AppliedMigration.For(m))
+		}
+		v += 1
+	}
+	let planBuf = List[Migration].WithCapacity(150)
+	t.AssertOk(PlanUpInto(migs, applied, planBuf))
+	t.Equal(planBuf.Len(), 135, "PlanUpInto >256 migrations count")
+	t.Equal(planBuf[0].version, 136)
+	t.Equal(planBuf[134].version, 270)
+
+	// Tampered checksum on >256-byte SQL MUST still fail closed!
+	let badApplied = List[AppliedMigration].WithCapacity(1)
+	badApplied.Push(AppliedMigration.New(1, "m_1", "0000000000000000000000000000000000000000000000000000000000000000"))
+	t.Equal(t.AssertErr(PlanUpInto(migs, badApplied, planBuf)).kind.ToString(), "checksum mismatch")
+}

@@ -97,19 +97,52 @@ fun FormatI64Digits(v: I64, var buf: Array[U8, 24]) -> I64 {
 	pos
 }
 
+@NoGC
+fun CopySliceIntoStack256(var dst: Array[U8, 256], offset: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[offset + i] = src[i]
+		i += 1
+	}
+	offset + n
+}
+
 /// Computes the raw 32-byte SHA-256 digest of `migration` with zero heap allocations.
+/// Coalesces payloads <= 256 bytes into a single stack buffer to issue 1 `Sha256Hasher.Update` call instead of 8.
 fun ChecksumRaw(migration: Migration) -> Array[U8, 32] {
-	var h = hash.Sha256Hasher.New()
-	h.Update(MIGRATION_CHECKSUM_PREFIX)
 	var numBuf: Array[U8, 24] = Array.Zero()
 	let start = FormatI64Digits(migration.version, var numBuf)
+	let numLen = 24 - start
+	let nameBytes = migration.name.Bytes()
+	let upBytes = migration.upSql.Bytes()
+	let downBytes = migration.downSql.Bytes()
+	let totalLen = MIGRATION_CHECKSUM_PREFIX.Len() + numLen + 3 + nameBytes.Len() + upBytes.Len() + downBytes.Len()
+	var h = hash.Sha256Hasher.New()
+	if totalLen <= 256 {
+		var msgBuf: Array[U8, 256] = Array.Zero()
+		var pos = CopySliceIntoStack256(var msgBuf, 0, MIGRATION_CHECKSUM_PREFIX)
+		pos = CopySliceIntoStack256(var msgBuf, pos, numBuf.AsSlice()[start..24])
+		msgBuf[pos] = b'|'
+		pos += 1
+		pos = CopySliceIntoStack256(var msgBuf, pos, nameBytes)
+		msgBuf[pos] = b'|'
+		pos += 1
+		pos = CopySliceIntoStack256(var msgBuf, pos, upBytes)
+		msgBuf[pos] = b'|'
+		pos += 1
+		pos = CopySliceIntoStack256(var msgBuf, pos, downBytes)
+		h.Update(msgBuf.AsSlice()[0..pos])
+		return h.Finish()
+	}
+	h.Update(MIGRATION_CHECKSUM_PREFIX)
 	h.Update(numBuf.AsSlice()[start..24])
 	h.Update(MIGRATION_PIPE)
-	h.Update(migration.name.Bytes())
+	h.Update(nameBytes)
 	h.Update(MIGRATION_PIPE)
-	h.Update(migration.upSql.Bytes())
+	h.Update(upBytes)
 	h.Update(MIGRATION_PIPE)
-	h.Update(migration.downSql.Bytes())
+	h.Update(downBytes)
 	h.Finish()
 }
 
@@ -156,13 +189,43 @@ fun CloneMigrations(items: List[Migration]) -> List[Migration] {
 	out
 }
 
-/// In-place O(n log n) heapsort of `migrations` ascending by version (zero auxiliary allocations).
+/// Sorts `migrations` ascending by version with O(n) fast paths for already-ascending and reverse-sorted
+/// inputs, falling back to in-place O(n log n) heapsort (zero auxiliary allocations).
 fun SortMigrationsAsc(items: List[Migration]) -> List[Migration] {
-	let out = CloneMigrations(items)
-	let n = out.Len()
+	let n = items.Len()
 	if n <= 1 {
+		return CloneMigrations(items)
+	}
+	var isAsc = true
+	var isDesc = true
+	var k: I64 = 1
+	for k < n {
+		let prev = items[k - 1].version
+		let cur = items[k].version
+		if prev > cur {
+			isAsc = false
+		}
+		if prev < cur {
+			isDesc = false
+		}
+		if !isAsc && !isDesc {
+			break
+		}
+		k += 1
+	}
+	if isAsc {
+		return CloneMigrations(items)
+	}
+	if isDesc {
+		let out = List[Migration].WithCapacity(n)
+		var ri = n - 1
+		for ri >= 0 {
+			out.Push(items[ri])
+			ri -= 1
+		}
 		return out
 	}
+	let out = CloneMigrations(items)
 	var start = n >> 1
 	for start > 0 {
 		start -= 1
@@ -329,14 +392,23 @@ fun ValidateMigrationList(migrations: List[Migration]) -> List[Migration] ! SqlB
 	.Ok(sorted)
 }
 
-fun FindMigration(sorted: List[Migration], version: I64) -> ?Migration {
+fun FindMigrationIdx(sorted: List[Migration], version: I64, hint: I64) -> I64 {
+	let n = sorted.Len()
+	if hint >= 0 && hint < n {
+		if sorted[hint].version == version {
+			return hint
+		}
+		if hint + 1 < n && sorted[hint + 1].version == version {
+			return hint + 1
+		}
+	}
 	var lo: I64 = 0
-	var hi: I64 = sorted.Len() - 1
+	var hi: I64 = n - 1
 	for lo <= hi {
 		let mid = lo + ((hi - lo) >> 1)
 		let v = sorted[mid].version
 		if v == version {
-			return .Some(sorted[mid])
+			return mid
 		}
 		if v < version {
 			lo = mid + 1
@@ -344,54 +416,123 @@ fun FindMigration(sorted: List[Migration], version: I64) -> ?Migration {
 			hi = mid - 1
 		}
 	}
-	.None
+	-1
 }
 
-/// Validates applied migrations against `sortedMigrations` and returns the set of applied versions
-/// so callers (`PlanUp`) do not rebuild the same set twice.
-fun ValidateApplied(sortedMigrations: List[Migration], applied: List[AppliedMigration]) -> Set[I64] ! SqlBuilderError {
-	let seen: Set[I64] = []
-	var i: I64 = 0
-	let n = applied.Len()
-	for i < n {
-		let a = applied[i]
-		if seen.Has(a.version) {
-			return .Err(SqlBuilderError.DuplicateMigration("sql-builder: duplicate applied migration version " + a.version.ToString()))
-		}
-		seen.Add(a.version)
-		match FindMigration(sortedMigrations, a.version) {
-			.None => {
+/// Validates applied migrations against `sorted` and populates `out` with pending migrations
+/// using a stack bitset (0 heap allocs for <= 256 migrations) or a flat byte flag array.
+fun ValidateAndCollectPending(
+	sorted: List[Migration],
+	applied: List[AppliedMigration],
+	collectPending: Bool,
+	out: List[Migration],
+) -> Unit ! SqlBuilderError {
+	let n = sorted.Len()
+	let an = applied.Len()
+	if n <= 256 {
+		var bits: Array[U64, 4] = Array.Zero()
+		var hint: I64 = 0
+		var i: I64 = 0
+		for i < an {
+			let a = applied[i]
+			let idx = FindMigrationIdx(sorted, a.version, hint)
+			if idx < 0 {
 				return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: applied migration version " + a.version.ToString() + " not found in migration set"))
 			}
-			.Some(m) => {
-				if !ChecksumMatchesHex(m, a.checksum) {
-					return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: checksum mismatch for migration version " + a.version.ToString()))
+			let word = idx >> 6
+			let mask = 1u64 << ((idx & 63) as U64)
+			if (bits[word] & mask) != 0u64 {
+				return .Err(SqlBuilderError.DuplicateMigration("sql-builder: duplicate applied migration version " + a.version.ToString()))
+			}
+			bits[word] = bits[word] | mask
+			let m = sorted[idx]
+			if a.name != m.name {
+				return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: name mismatch for migration version " + a.version.ToString()))
+			}
+			if !ChecksumMatchesHex(m, a.checksum) {
+				return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: checksum mismatch for migration version " + a.version.ToString()))
+			}
+			hint = idx
+			i += 1
+		}
+		if collectPending {
+			var mi: I64 = 0
+			for mi < n {
+				let word = mi >> 6
+				let mask = 1u64 << ((mi & 63) as U64)
+				if (bits[word] & mask) == 0u64 {
+					out.Push(sorted[mi])
 				}
-				if a.name != m.name {
-					return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: name mismatch for migration version " + a.version.ToString()))
-				}
+				mi += 1
 			}
 		}
+		return .Ok(.())
+	}
+
+	let flags = List[U8].WithCapacity(n)
+	var fi: I64 = 0
+	for fi < n {
+		flags.Push(0u8)
+		fi += 1
+	}
+	var hint: I64 = 0
+	var i: I64 = 0
+	for i < an {
+		let a = applied[i]
+		let idx = FindMigrationIdx(sorted, a.version, hint)
+		if idx < 0 {
+			return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: applied migration version " + a.version.ToString() + " not found in migration set"))
+		}
+		if flags[idx] != 0u8 {
+			return .Err(SqlBuilderError.DuplicateMigration("sql-builder: duplicate applied migration version " + a.version.ToString()))
+		}
+		flags.Set(idx, 1u8)
+		let m = sorted[idx]
+		if a.name != m.name {
+			return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: name mismatch for migration version " + a.version.ToString()))
+		}
+		if !ChecksumMatchesHex(m, a.checksum) {
+			return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: checksum mismatch for migration version " + a.version.ToString()))
+		}
+		hint = idx
 		i += 1
 	}
-	.Ok(seen)
+	if collectPending {
+		var mi: I64 = 0
+		for mi < n {
+			if flags[mi] == 0u8 {
+				out.Push(sorted[mi])
+			}
+			mi += 1
+		}
+	}
+	.Ok(.())
+}
+
+/// Builds the deterministic pending-upgrade plan into a reusable `out` buffer: migrations sorted
+/// ascending by version, excluding already-applied versions, after validating duplicates and checksums.
+pub fun PlanUpInto(
+	migrations: List[Migration],
+	applied: List[AppliedMigration],
+	out: List[Migration],
+) -> Unit ! SqlBuilderError {
+	out.Clear()
+	let sorted = try ValidateMigrationList(migrations)
+	try ValidateAndCollectPending(sorted, applied, true, out)
+	.Ok(.())
 }
 
 /// Builds the deterministic pending-upgrade plan: migrations sorted ascending by version,
 /// excluding already-applied versions, after validating duplicates and checksums.
 pub fun PlanUp(migrations: List[Migration], applied: List[AppliedMigration]) -> List[Migration] ! SqlBuilderError {
 	let sorted = try ValidateMigrationList(migrations)
-	let appliedSet = try ValidateApplied(sorted, applied)
-	let pending = List[Migration].WithCapacity(sorted.Len() - applied.Len())
-	var i: I64 = 0
-	let n = sorted.Len()
-	for i < n {
-		let m = sorted[i]
-		if !appliedSet.Has(m.version) {
-			pending.Push(m)
-		}
-		i += 1
+	let cap = if sorted.Len() > applied.Len() {
+		sorted.Len() - applied.Len()
+	} else {
+		0
 	}
+	let pending = List[Migration].WithCapacity(cap)
+	try ValidateAndCollectPending(sorted, applied, true, pending)
 	.Ok(pending)
 }
 
@@ -414,10 +555,10 @@ pub fun PlanDown(
 		return .Err(SqlBuilderError.LimitExceeded("sql-builder: rollback steps must be non-negative"))
 	}
 	let sorted = try ValidateMigrationList(migrations)
-	_ = try ValidateApplied(sorted, applied)
+	let dummy: List[Migration] = []
+	try ValidateAndCollectPending(sorted, applied, false, dummy)
 	if steps == 0 {
-		let empty: List[Migration] = []
-		return .Ok(empty)
+		return .Ok(dummy)
 	}
 	let descApplied = SortAppliedByVersion(applied, true)
 	let take = if steps < descApplied.Len() {
@@ -429,12 +570,11 @@ pub fun PlanDown(
 	var i: I64 = 0
 	for i < take {
 		let a = descApplied[i]
-		match FindMigration(sorted, a.version) {
-			.Some(m) => out.Push(m)
-			.None => {
-				return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: applied migration version " + a.version.ToString() + " not found in migration set"))
-			}
+		let idx = FindMigrationIdx(sorted, a.version, -1)
+		if idx < 0 {
+			return .Err(SqlBuilderError.ChecksumMismatch("sql-builder: applied migration version " + a.version.ToString() + " not found in migration set"))
 		}
+		out.Push(sorted[idx])
 		i += 1
 	}
 	.Ok(out)

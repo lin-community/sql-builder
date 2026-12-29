@@ -208,9 +208,120 @@ def Expr {
 	}
 }
 
-/// Renders a list of conditions joined by `AND` into `sb`.
+/// Persistent immutable singly-linked node for O(1) zero-copy `Cond` chaining.
+struct CondNode {
+	cond: Cond
+	prev: ?^CondNode
+	len: I64
+}
+
+/// Persistent immutable singly-linked node for O(1) zero-copy `JoinClause` chaining.
+struct JoinNode {
+	clause: JoinClause
+	prev: ?^JoinNode
+	len: I64
+}
+
+/// Persistent immutable singly-linked node for O(1) zero-copy `OrderBy` chaining.
+struct OrderNode {
+	order: OrderBy
+	prev: ?^OrderNode
+	len: I64
+}
+
+/// Persistent immutable singly-linked node for O(1) zero-copy `CteClause` chaining.
+struct CteNode {
+	cte: CteClause
+	prev: ?^CteNode
+	len: I64
+}
+
+@Inline
+fun CondChainLen(head: ?^CondNode) -> I64 {
+	match head {
+		.None => 0
+		.Some(n) => n.len
+	}
+}
+
+@Inline
+fun JoinChainLen(head: ?^JoinNode) -> I64 {
+	match head {
+		.None => 0
+		.Some(n) => n.len
+	}
+}
+
+@Inline
+fun OrderChainLen(head: ?^OrderNode) -> I64 {
+	match head {
+		.None => 0
+		.Some(n) => n.len
+	}
+}
+
+@Inline
+fun CteChainLen(head: ?^CteNode) -> I64 {
+	match head {
+		.None => 0
+		.Some(n) => n.len
+	}
+}
+
+fun AppendCondChainRec(
+	outSql: List[U8],
+	params: List[SqlParam],
+	dialect: Dialect,
+	limits: SqlLimits,
+	depth: I64,
+	node: ^CondNode,
+) -> Unit ! SqlBuilderError {
+	if let .Some(prev) = node.prev {
+		try AppendCondChainRec(outSql, params, dialect, limits, depth, prev)
+		outSql.AppendSlice(b" AND ")
+	}
+	AppendCond(outSql, params, dialect, limits, depth, node.cond)
+}
+
+/// Renders a persistent `CondNode` chain joined by `AND` in insertion order into `outSql`.
+fun AppendCondChain(
+	outSql: List[U8],
+	params: List[SqlParam],
+	dialect: Dialect,
+	limits: SqlLimits,
+	depth: I64,
+	head: ^CondNode,
+) -> Unit ! SqlBuilderError {
+	if head.len <= 32 {
+		return AppendCondChainRec(outSql, params, dialect, limits, depth, head)
+	}
+	let items = List[Cond].WithCapacity(head.len)
+	var cur: ?^CondNode = .Some(head)
+	for true {
+		match cur {
+			.None => break
+			.Some(n) => {
+				items.Push(n.cond)
+				cur = n.prev
+			}
+		}
+	}
+	var i = items.Len() - 1
+	var first = true
+	for i >= 0 {
+		if !first {
+			outSql.AppendSlice(b" AND ")
+		}
+		first = false
+		try AppendCond(outSql, params, dialect, limits, depth, items[i])
+		i -= 1
+	}
+	.Ok(.())
+}
+
+/// Renders a list of conditions joined by `AND` into `outSql`.
 fun AppendCondList(
-	sb: StringBuilder,
+	outSql: List[U8],
 	params: List[SqlParam],
 	dialect: Dialect,
 	limits: SqlLimits,
@@ -218,19 +329,20 @@ fun AppendCondList(
 	conds: List[Cond],
 ) -> Unit ! SqlBuilderError {
 	var i: I64 = 0
-	for i < conds.Len() {
+	let n = conds.Len()
+	for i < n {
 		if i > 0 {
-			sb.Append(" AND ")
+			outSql.AppendSlice(b" AND ")
 		}
-		try AppendCond(sb, params, dialect, limits, depth, conds[i])
+		try AppendCond(outSql, params, dialect, limits, depth, conds[i])
 		i += 1
 	}
 	.Ok(.())
 }
 
-/// Renders `cond` into `sb`, appending values to `params`, enforcing SQL limits and subquery depth.
+/// Renders `cond` into `outSql`, appending values to `params`, enforcing SQL limits and subquery depth.
 fun AppendCond(
-	sb: StringBuilder,
+	outSql: List[U8],
 	params: List[SqlParam],
 	dialect: Dialect,
 	limits: SqlLimits,
@@ -239,130 +351,134 @@ fun AppendCond(
 ) -> Unit ! SqlBuilderError {
 	match cond {
 		.Eq(col, value) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" = ")
-			try AppendBoundParam(sb, params, dialect, limits, value)
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" = ")
+			try AppendBoundParam(outSql, params, dialect, limits, value)
 		}
 		.Ne(col, value) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" <> ")
-			try AppendBoundParam(sb, params, dialect, limits, value)
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" <> ")
+			try AppendBoundParam(outSql, params, dialect, limits, value)
 		}
 		.Lt(col, value) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" < ")
-			try AppendBoundParam(sb, params, dialect, limits, value)
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" < ")
+			try AppendBoundParam(outSql, params, dialect, limits, value)
 		}
 		.Lte(col, value) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" <= ")
-			try AppendBoundParam(sb, params, dialect, limits, value)
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" <= ")
+			try AppendBoundParam(outSql, params, dialect, limits, value)
 		}
 		.Gt(col, value) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" > ")
-			try AppendBoundParam(sb, params, dialect, limits, value)
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" > ")
+			try AppendBoundParam(outSql, params, dialect, limits, value)
 		}
 		.Gte(col, value) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" >= ")
-			try AppendBoundParam(sb, params, dialect, limits, value)
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" >= ")
+			try AppendBoundParam(outSql, params, dialect, limits, value)
 		}
 		.In(col, values) => {
-			if values.Len() == 0 {
+			let n = values.Len()
+			if n == 0 {
 				try ValidateIdentBytes(col.Bytes())
-				sb.Append("1 = 0")
+				outSql.AppendSlice(b"1 = 0")
 			} else {
-				try AppendIdent(sb, dialect, col)
-				sb.Append(" IN (")
+				try AppendIdent(outSql, dialect, col)
+				outSql.AppendSlice(b" IN (")
 				var i: I64 = 0
-				for i < values.Len() {
+				for i < n {
 					if i > 0 {
-						sb.Append(", ")
+						outSql.AppendSlice(b", ")
 					}
-					try AppendBoundParam(sb, params, dialect, limits, values[i])
+					try AppendBoundParam(outSql, params, dialect, limits, values[i])
 					i += 1
 				}
-				sb.Append(")")
+				outSql.Push(b')')
 			}
 		}
 		.NotIn(col, values) => {
-			if values.Len() == 0 {
+			let n = values.Len()
+			if n == 0 {
 				try ValidateIdentBytes(col.Bytes())
-				sb.Append("1 = 1")
+				outSql.AppendSlice(b"1 = 1")
 			} else {
-				try AppendIdent(sb, dialect, col)
-				sb.Append(" NOT IN (")
+				try AppendIdent(outSql, dialect, col)
+				outSql.AppendSlice(b" NOT IN (")
 				var i: I64 = 0
-				for i < values.Len() {
+				for i < n {
 					if i > 0 {
-						sb.Append(", ")
+						outSql.AppendSlice(b", ")
 					}
-					try AppendBoundParam(sb, params, dialect, limits, values[i])
+					try AppendBoundParam(outSql, params, dialect, limits, values[i])
 					i += 1
 				}
-				sb.Append(")")
+				outSql.Push(b')')
 			}
 		}
 		.Like(col, value) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" LIKE ")
-			try AppendBoundParam(sb, params, dialect, limits, value)
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" LIKE ")
+			try AppendBoundParam(outSql, params, dialect, limits, value)
 		}
 		.IsNull(col) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" IS NULL")
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" IS NULL")
 		}
 		.IsNotNull(col) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" IS NOT NULL")
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" IS NOT NULL")
 		}
 		.Between(col, low, high) => {
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" BETWEEN ")
-			try AppendBoundParam(sb, params, dialect, limits, low)
-			sb.Append(" AND ")
-			try AppendBoundParam(sb, params, dialect, limits, high)
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" BETWEEN ")
+			try AppendBoundParam(outSql, params, dialect, limits, low)
+			outSql.AppendSlice(b" AND ")
+			try AppendBoundParam(outSql, params, dialect, limits, high)
 		}
 		.And(items) => {
-			if items.Len() == 0 {
-				sb.Append("1 = 1")
+			let n = items.Len()
+			if n == 0 {
+				outSql.AppendSlice(b"1 = 1")
 			} else {
-				sb.Append("(")
+				outSql.Push(b'(')
 				var i: I64 = 0
-				for i < items.Len() {
+				for i < n {
 					if i > 0 {
-						sb.Append(" AND ")
+						outSql.AppendSlice(b" AND ")
 					}
-					try AppendCond(sb, params, dialect, limits, depth, items[i])
+					try AppendCond(outSql, params, dialect, limits, depth, items[i])
 					i += 1
 				}
-				sb.Append(")")
+				outSql.Push(b')')
 			}
 		}
 		.Or(items) => {
-			if items.Len() == 0 {
-				sb.Append("1 = 0")
+			let n = items.Len()
+			if n == 0 {
+				outSql.AppendSlice(b"1 = 0")
 			} else {
-				sb.Append("(")
+				outSql.Push(b'(')
 				var i: I64 = 0
-				for i < items.Len() {
+				for i < n {
 					if i > 0 {
-						sb.Append(" OR ")
+						outSql.AppendSlice(b" OR ")
 					}
-					try AppendCond(sb, params, dialect, limits, depth, items[i])
+					try AppendCond(outSql, params, dialect, limits, depth, items[i])
 					i += 1
 				}
-				sb.Append(")")
+				outSql.Push(b')')
 			}
 		}
 		.NotOf(items) => {
 			if items.Len() == 0 {
-				sb.Append("1 = 0")
+				outSql.AppendSlice(b"1 = 0")
 			} else {
-				sb.Append("NOT (")
-				try AppendCondList(sb, params, dialect, limits, depth, items)
-				sb.Append(")")
+				outSql.AppendSlice(b"NOT (")
+				try AppendCondList(outSql, params, dialect, limits, depth, items)
+				outSql.Push(b')')
 			}
 		}
 		.RawUnsafe(raw, rawParams) => {
@@ -370,41 +486,41 @@ fun AppendCond(
 				return .Err(SqlBuilderError.LimitExceeded("sql-builder: raw SQL fragment exceeds maxSqlBytes"))
 			}
 			try AppendRawParams(params, rawParams, limits)
-			sb.Append(raw)
+			outSql.AppendSlice(raw.Bytes())
 		}
 		.Subquery(sub) => {
 			if depth + 1 > limits.maxSubqueryDepth {
 				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
 			}
-			sb.Append("(")
-			try AppendSelectInto(sb, params, dialect, limits, sub, depth + 1)
-			sb.Append(")")
+			outSql.Push(b'(')
+			try AppendSelectInto(outSql, params, dialect, limits, sub, depth + 1)
+			outSql.Push(b')')
 		}
 		.Exists(sub) => {
 			if depth + 1 > limits.maxSubqueryDepth {
 				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
 			}
-			sb.Append("EXISTS (")
-			try AppendSelectInto(sb, params, dialect, limits, sub, depth + 1)
-			sb.Append(")")
+			outSql.AppendSlice(b"EXISTS (")
+			try AppendSelectInto(outSql, params, dialect, limits, sub, depth + 1)
+			outSql.Push(b')')
 		}
 		.InSubquery(col, sub) => {
 			if depth + 1 > limits.maxSubqueryDepth {
 				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
 			}
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" IN (")
-			try AppendSelectInto(sb, params, dialect, limits, sub, depth + 1)
-			sb.Append(")")
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" IN (")
+			try AppendSelectInto(outSql, params, dialect, limits, sub, depth + 1)
+			outSql.Push(b')')
 		}
 		.NotInSubquery(col, sub) => {
 			if depth + 1 > limits.maxSubqueryDepth {
 				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
 			}
-			try AppendIdent(sb, dialect, col)
-			sb.Append(" NOT IN (")
-			try AppendSelectInto(sb, params, dialect, limits, sub, depth + 1)
-			sb.Append(")")
+			try AppendIdent(outSql, dialect, col)
+			outSql.AppendSlice(b" NOT IN (")
+			try AppendSelectInto(outSql, params, dialect, limits, sub, depth + 1)
+			outSql.Push(b')')
 		}
 	}
 	.Ok(.())

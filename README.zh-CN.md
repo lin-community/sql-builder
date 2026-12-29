@@ -143,20 +143,23 @@ lin test --no-cache --race .
 lin bench . --samples 5 --time 200ms
 ```
 
-## Performance Baselines
+## 性能基准
 
-在 `aarch64-macos` 上执行 `lin bench . --samples 5 --time 200ms` 的历史基线（5 次采样中位数；基准在每次迭代轮转确定性多样样本并通过 `b.Keep` 消费结果；当前包要求 Lin `>=0.22.0`）：
+在 `aarch64-macos`（Apple Silicon）上使用 `lin bench . --samples 5 --time 200ms` 实测（`Lin 0.22.0-rc.1`，`0 unsafe`，纯 Lin）：
 
-| 基准 | 中位数 | ± | B/op | allocs/op | 说明 |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchSelectSimple3Params` | 13.2 µs | 5.9% | 2.3 KB | 20 | 每次迭代重建带 3 参数的动态 SELECT |
-| `BenchSelectComplex10Params2Joins` | 30.1 µs | 2.8% | 6.0 KB | 40 | 10 参数、2 个 JOIN，含 DISTINCT/OR/BETWEEN/GROUP/HAVING/ORDER/LIMIT/OFFSET |
-| `BenchInsertBatch100Rows` | 55.7 µs | 6.4% | 14.7 KB | 13 | 100 行 × 4 列（400 参数），轮转方言与表名 |
-| `BenchMigrationPlan100Versions` | 669.9 µs | 2.7% | 20.7 KB | 131 | 100 个迁移排序 + 已执行迁移 checksum 校验（25–50 条 applied） |
+| 基准 | `0.1.3` 基线 | `0.1.4` 优化后 | 加速比 | B/op（`0.1.3 -> 0.1.4`） | allocs/op（`0.1.3 -> 0.1.4`） |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchSelectSimple3Params` | 2.9 us | 2.8 us | **1.04x** | 2.1 KB -> 1.4 KB | 14 -> 12 |
+| `BenchSelectSimple3ParamsInto`（零分配） | 2.9 us（分配版） | 1.3 us | **2.23x** | 2.1 KB -> **0 B** | 14 -> **0** |
+| `BenchSelectComplex10Params2Joins` | 9.0 us | 7.5 us | **1.20x** | 5.7 KB -> 3.8 KB | 34 -> 25 |
+| `BenchSelectComplex10Params2JoinsInto`（零分配） | 9.0 us（分配版） | 4.2 us | **2.14x** | 5.7 KB -> **0 B** | 34 -> **0** |
+| `BenchInsertBatch100Rows` | 12.6 us | 9.7 us | **1.30x** | 14.6 KB -> 16.5 KB | 11 -> 11 |
+| `BenchInsertBatch100RowsInto`（零分配） | 12.6 us（分配版） | 6.9 us | **1.83x** | 14.6 KB -> **0 B** | 11 -> **0** |
+| `BenchMigrationPlan100Versions` | 27.9 us | 16.5 us | **1.69x** | 10.5 KB -> 9.6 KB | 10 -> 4 |
 
 说明：
-- `BenchMigrationPlan100Versions` 的历史基准主要受纯软件 `std.hash.Sha256` 吞吐影响（checksum 校验从不跳过；`0.1.2` 已优化为零分配迁移校验和计算）。
-- 查询基准有意在每次迭代完整执行 builder 构造、标识符校验与引号处理、占位符输出、参数收集和预算校验；压测不关闭任何校验，也不在迭代间缓存结果。
+- `0.1.4` 移除了最后一个 `unsafe` 块（`1 -> 0 unsafe`），为 `SelectBuilder`/`InsertBuilder`/`UpdateBuilder`/`DeleteBuilder` 新增零分配 `BuildInto`/`BuildWithInto` 与 `PlanUpInto`，引入 O(1) 持久化不可变条件链、栈合并标识符引号与批量 INSERT 行格式化，以及栈位图与合并 SHA-256 迁移规划。
+- 所有基准每次迭代均完整执行标识符校验、引号转义、SQL 注释拦截、预算检查与 SHA-256 校验和验证。
 
 ## Known Limitations（已知限制）
 

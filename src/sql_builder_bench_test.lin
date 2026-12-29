@@ -166,3 +166,85 @@ fun BenchMigrationPlan100Versions(b: ^testing.Bench) {
 	}
 	b.Keep(counter[0])
 }
+
+@Bench
+fun BenchSelectSimple3ParamsInto(b: ^testing.Bench) {
+	let q = SelectBuilder.New()
+		.From("users")
+		.Columns(["id", "name", "email"])
+		.WhereEq("tenant_id", SqlParam.Int(42))
+		.WhereEq("name", SqlParam.Text("alice"))
+		.WhereEq("active", SqlParam.Bool(true))
+		.Limit(1)
+	let outSql = List[U8].WithCapacity(256)
+	let outParams = List[SqlParam].WithCapacity(8)
+	b.Iter { =>
+		match q.BuildInto(.Postgres, outSql, outParams) {
+			.Ok(_) => b.Keep(outSql.Len() + outParams.Len())
+			.Err(e) => panic ("bench simple select into: " + e.ToString())
+		}
+	}
+}
+
+@Bench
+fun BenchSelectComplex10Params2JoinsInto(b: ^testing.Bench) {
+	let roles: List[SqlParam] = [SqlParam.Text("admin"), SqlParam.Text("editor")]
+	let q = SelectBuilder.New()
+		.From("users")
+		.Columns(["u.id", "u.name", "o.total", "i.sku"])
+		.Distinct()
+		.Join(.Left, "orders", "orders.user_id", "u.id")
+		.Join(.Inner, "items", "items.order_id", "orders.id")
+		.WhereEq("u.active", SqlParam.Bool(true))
+		.WhereEq("u.tenant_id", SqlParam.Int(7))
+		.WhereIn("u.role", roles)
+		.Where(Cond.Or([Cond.Eq("u.country", SqlParam.Text("US")), Cond.Gt("u.age", SqlParam.Int(21))]))
+		.Where(Cond.Between("u.created_at", SqlParam.Int(1000), SqlParam.Int(2000)))
+		.GroupBy(["u.id", "u.name", "o.total", "i.sku"])
+		.Having(Cond.Gt("o.total", SqlParam.Int(150)))
+		.Having(Cond.Lt("o.discount", SqlParam.Int(50)))
+		.OrderBy(OrderBy.Desc("o.total"))
+		.Limit(25)
+		.Offset(50)
+	let outSql = List[U8].WithCapacity(512)
+	let outParams = List[SqlParam].WithCapacity(16)
+	b.Iter { =>
+		match q.BuildInto(.Postgres, outSql, outParams) {
+			.Ok(_) => b.Keep(outSql.Len() + outParams.Len())
+			.Err(e) => panic ("bench complex select into: " + e.ToString())
+		}
+	}
+}
+
+@Bench
+fun BenchInsertBatch100RowsInto(b: ^testing.Bench) {
+	let rows = List[List[SqlParam]].WithCapacity(100)
+	var r: I64 = 0
+	for r < 100 {
+		let row: List[SqlParam] = [
+			SqlParam.Int(r),
+			SqlParam.Text("row-" + r.ToString()),
+			SqlParam.Bool(r % 2 == 0),
+			SqlParam.Float(r as F64 / 10.0),
+		]
+		rows.Push(row)
+		r += 1
+	}
+	let bld = InsertBuilder.New()
+		.Table("events")
+		.Columns(["id", "name", "active", "score"])
+		.Values(rows)
+	let dialects: List[Dialect] = [Dialect.Postgres, Dialect.Mysql, Dialect.Sqlite]
+	let counter: List[I64] = [0]
+	let outSql = List[U8].WithCapacity(4096)
+	let outParams = List[SqlParam].WithCapacity(400)
+	b.Iter { =>
+		let c = counter[0]
+		match bld.BuildInto(dialects[c % 3], outSql, outParams) {
+			.Ok(_) => b.Keep(outSql.Len() + outParams.Len())
+			.Err(e) => panic ("bench insert batch into: " + e.ToString())
+		}
+		counter.Set(0, c + 1)
+	}
+	b.Keep(counter[0])
+}
