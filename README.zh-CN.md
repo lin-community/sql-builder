@@ -1,5 +1,7 @@
 # sql-builder
 
+[English](README.md) | 简体中文
+
 纯 Lin、零依赖的类型安全 SQL 查询构建器（`SELECT` / `INSERT` / `UPDATE` / `DELETE` / `JOIN` / 子查询）与确定性版本化迁移规划器，对齐 PostgreSQL、MySQL 与 SQLite 三种方言。
 
 所有生成的 SQL 都与有序的 `List[SqlParam]` 配对，并与本工作区数据库驱动参数类型 1:1 对应；业务值永不拼接进 SQL 文本。
@@ -35,14 +37,14 @@
 
 ```toml
 [dependencies]
-"lin-community/sql-builder" = "0.1.0"
+"lin-community/sql-builder" = "0.1.2"
 ```
 
 ```bash
 lin fetch
 ```
 
-要求 Lin `>=0.20.0`。本包为 100% 纯 Lin、零第三方依赖，包源码零 `unsafe`。
+要求 Lin `>=0.22.0`。本包为 100% 纯 Lin、零第三方依赖，包源码零 `unsafe`。`0.1.2` 新增单遍 `AppendIdentBytes`、惰性构建列表、模板批量 `INSERT` 与零分配迁移校验和优化。
 
 ## 快速开始
 
@@ -143,7 +145,7 @@ lin bench . --samples 5 --time 200ms
 
 ## Performance Baselines
 
-在 `lin 0.20.2 (aarch64-macos)` 上执行 `lin bench . --samples 5 --time 200ms` 实测（5 次采样中位数；基准在每次迭代轮转确定性多样样本并通过 `b.Keep` 消费结果）：
+在 `aarch64-macos` 上执行 `lin bench . --samples 5 --time 200ms` 的历史基线（5 次采样中位数；基准在每次迭代轮转确定性多样样本并通过 `b.Keep` 消费结果；当前包要求 Lin `>=0.22.0`）：
 
 | 基准 | 中位数 | ± | B/op | allocs/op | 说明 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -153,7 +155,7 @@ lin bench . --samples 5 --time 200ms
 | `BenchMigrationPlan100Versions` | 669.9 µs | 2.7% | 20.7 KB | 131 | 100 个迁移排序 + 已执行迁移 checksum 校验（25–50 条 applied） |
 
 说明：
-- `BenchMigrationPlan100Versions` 的耗时主要来自 `lin 0.20.2` 目标上的纯软件 `std.hash.Sha256`（每个短迁移 checksum 约 15 µs）。checksum 校验从不跳过；待 `0.20.3+` 发布硬件加速 `std.hash.Sha256` 后该基线预计显著下降。
+- `BenchMigrationPlan100Versions` 的历史基准主要受纯软件 `std.hash.Sha256` 吞吐影响（checksum 校验从不跳过；`0.1.2` 已优化为零分配迁移校验和计算）。
 - 查询基准有意在每次迭代完整执行 builder 构造、标识符校验与引号处理、占位符输出、参数收集和预算校验；压测不关闭任何校验，也不在迭代间缓存结果。
 
 ## Known Limitations（已知限制）
@@ -165,7 +167,7 @@ lin bench . --samples 5 --time 200ms
 - 标识符会校验长度/控制字符/分号并始终安全加引号；标识符上限为 128 字节、最多 2 段点分。
 - 迁移仅为规划器（Sans-IO）：事务执行、锁与持久化 `applied` 记录由调用方负责。已执行 checksum 可检测 version/name/upSql/downSql 篡改；已执行版本若不在提供的迁移集合中会返回 `.ChecksumMismatch`。
 - Builder 采用值语义链式调用（修改时复制列表头），因此可跨协程安全共享只读模板。`InsertBuilder.Values` 复制外层行列表但保留对调用方行列表与参数的引用；传入后请将行/参数视为不可变。
-- 为绕过 Lin `0.20.2` 的 #ISSUE-060（直接递归枚举载荷丢失），`Cond.Not` 内部以 `NotOf(List[Cond])` 存储；公开的 `Cond.Not(cond)` 构造器保持不变。
+- 为避免直接递归枚举载荷布局问题，`Cond.Not` 内部以 `NotOf(List[Cond])` 存储；公开的 `Cond.Not(cond)` 构造器保持不变。
 
 ## License
 

@@ -1,5 +1,7 @@
 # sql-builder
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency, type-safe SQL query builder (`SELECT` / `INSERT` / `UPDATE` / `DELETE` / `JOIN` / subqueries) and a deterministic versioned migration planner for PostgreSQL, MySQL, and SQLite.
 
 All rendered SQL is paired with an ordered `List[SqlParam]` that maps 1:1 to the workspace database drivers, so business values never get interpolated into SQL text.
@@ -35,14 +37,14 @@ All rendered SQL is paired with an ordered `List[SqlParam]` that maps 1:1 to the
 
 ```toml
 [dependencies]
-"lin-community/sql-builder" = "0.1.0"
+"lin-community/sql-builder" = "0.1.2"
 ```
 
 ```bash
 lin fetch
 ```
 
-Requires Lin `>=0.20.0`. This package is 100% pure Lin with zero third-party dependencies and zero `unsafe` in package source.
+Requires Lin `>=0.22.0`. This package is 100% pure Lin with zero third-party dependencies and zero `unsafe` in package source. Recent `0.1.2` optimizations include single-pass `AppendIdentBytes`, lazy builder lists, template batch `INSERT`, and zero-alloc migration checksums.
 
 ## Quick Start
 
@@ -143,7 +145,7 @@ lin bench . --samples 5 --time 200ms
 
 ## Performance Baselines
 
-Measured on `lin 0.20.2 (aarch64-macos)` with `lin bench . --samples 5 --time 200ms` (middle of 5 samples; all benchmarks rotate deterministic input samples and consume results through `b.Keep`):
+Measured historically on `aarch64-macos` with `lin bench . --samples 5 --time 200ms` (middle of 5 samples; all benchmarks rotate deterministic input samples and consume results through `b.Keep`; package now requires Lin `>=0.22.0`):
 
 | Benchmark | Median | ± | B/op | allocs/op | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -153,7 +155,7 @@ Measured on `lin 0.20.2 (aarch64-macos)` with `lin bench . --samples 5 --time 20
 | `BenchMigrationPlan100Versions` | 669.9 µs | 2.7% | 20.7 KB | 131 | 100 migrations sorted + applied checksum verification (25–50 applied) |
 
 Notes:
-- `BenchMigrationPlan100Versions` is dominated by `std.hash.Sha256` in Lin `0.20.2`, which is pure-software on this target (about 15 µs per short applied-migration checksum). Checksum verification is never skipped; `0.20.3+` hardware-accelerated `std.hash.Sha256` is expected to reduce this baseline substantially once published.
+- `BenchMigrationPlan100Versions` historically reflected pure-software `std.hash.Sha256` throughput (checksum verification is never skipped; `0.1.2` adds zero-alloc migration checksum hashing).
 - The builder and query benchmarks intentionally include builder construction, identifier validation/quoting, placeholder emission, parameter collection, and limits checks on every iteration; no validation is disabled for benchmarks and no results are cached between iterations.
 
 ## Known Limitations
@@ -165,7 +167,7 @@ Notes:
 - Identifiers are validated for length/control characters/semicolons and safely quoted, but SQL reserved words must still be used with the quoting provided (which is always applied). Identifiers max out at 128 bytes and 2 dot-separated segments.
 - Migrations are planning-only (Sans-IO): transactional execution, locking, and recording applied rows remain the caller's responsibility. Applied checksums detect tampering with version/name/upSql/downSql; applied versions missing from the supplied migration set are rejected as `.ChecksumMismatch`.
 - Builders use value-semantic method chaining (lists are copied on mutation) so a builder can be shared read-only across coroutines. `InsertBuilder.Values` copies the outer row list but keeps references to caller row lists and values; treat passed rows/params as immutable after handing them to a builder.
-- `Cond.Not` is stored internally as `NotOf(List[Cond])` to work around Lin `0.20.2` issue #ISSUE-060 (direct recursive enum payloads lose payload); the public `Cond.Not(cond)` constructor remains available.
+- `Cond.Not` is stored internally as `NotOf(List[Cond])` to avoid direct recursive enum payload layout issues; the public `Cond.Not(cond)` constructor remains available.
 
 ## License
 
