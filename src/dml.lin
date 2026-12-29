@@ -19,6 +19,8 @@ pub struct InsertBuilder {
 	columns: ?List[String]
 	rows: ?List[List[SqlParam]]
 	conflictDoNothing: Bool
+	conflictCols: ?List[String]
+	conflictSets: ?List[SetClause]
 	returning: ?List[String]
 }
 
@@ -30,6 +32,8 @@ def InsertBuilder {
 			columns: .None
 			rows: .None
 			conflictDoNothing: false
+			conflictCols: .None
+			conflictSets: .None
 			returning: .None
 		}
 	}
@@ -97,6 +101,18 @@ def InsertBuilder {
 	pub fun OnConflictDoNothing(self) -> InsertBuilder {
 		var b = self
 		b.conflictDoNothing = true
+		b.conflictCols = .None
+		b.conflictSets = .None
+		b
+	}
+
+	/// Adds UPSERT semantics: PostgreSQL/SQLite emit `ON CONFLICT (<conflictCols>) DO UPDATE SET ...`,
+	/// MySQL emits `ON DUPLICATE KEY UPDATE ...`, binding all `sets` values as parameters.
+	pub fun OnConflictDoUpdate(self, conflictCols: List[String], sets: List[SetClause]) -> InsertBuilder {
+		var b = self
+		b.conflictDoNothing = false
+		b.conflictCols = .Some(CloneList[String](conflictCols))
+		b.conflictSets = .Some(CloneList[SetClause](sets))
 		b
 	}
 
@@ -132,8 +148,29 @@ def InsertBuilder {
 		}
 		let columnCount = OptListLen[String](self.columns)
 		let retCount = OptListLen[String](self.returning)
+		let upsertSetCount = OptListLen[SetClause](self.conflictSets)
+		let upsertColCount = OptListLen[String](self.conflictCols)
 		try CheckColumnBudget(columnCount, limits)
 		try CheckColumnBudget(retCount, limits)
+		try CheckColumnBudget(upsertSetCount, limits)
+		try CheckColumnBudget(upsertColCount, limits)
+
+		let hasUpsert = match self.conflictSets {
+			.Some(_) => true
+			.None => false
+		}
+		if hasUpsert {
+			if upsertSetCount == 0 {
+				return .Err(SqlBuilderError.EmptySet("sql-builder: UPSERT requires at least one Set assignment"))
+			}
+			let isMysql = match dialect {
+				.Mysql => true
+				_ => false
+			}
+			if !isMysql && upsertColCount == 0 {
+				return .Err(SqlBuilderError.EmptySet("sql-builder: ON CONFLICT DO UPDATE requires at least one conflict column"))
+			}
+		}
 
 		let rowCount = rows.Len()
 		let width = if columnCount == 0 {
@@ -156,7 +193,12 @@ def InsertBuilder {
 			return .Err(SqlBuilderError.LimitExceeded("sql-builder: parameter limit exceeded (max " + limits.maxParams.ToString() + ")"))
 		}
 		let totalParams = rowCount * width
-		var sqlCap = 160 + rowCount * (width * 6 + 8)
+		let capParams = if totalParams + upsertSetCount <= limits.maxParams {
+			totalParams + upsertSetCount
+		} else {
+			totalParams
+		}
+		var sqlCap = 160 + rowCount * (width * 6 + 8) + upsertSetCount * 24
 		let maxCap = limits.maxSqlBytes + 64
 		if maxCap > 64 && sqlCap > maxCap {
 			sqlCap = maxCap
@@ -165,7 +207,7 @@ def InsertBuilder {
 			sqlCap = 64
 		}
 		let sb = StringBuilder.WithCapacity(sqlCap)
-		let params = List[SqlParam].WithCapacity(totalParams)
+		let params = List[SqlParam].WithCapacity(capParams)
 		let useInsertIgnore = self.conflictDoNothing &&
 			(match dialect {
 			.Mysql => true
@@ -180,7 +222,14 @@ def InsertBuilder {
 		if let .Some(cols) = self.columns {
 			if cols.Len() > 0 {
 				sb.Append(" (")
-				try AppendColumnList(sb, dialect, cols)
+				var ci0: I64 = 0
+				for ci0 < cols.Len() {
+					if ci0 > 0 {
+						sb.Append(", ")
+					}
+					try AppendIdent(sb, dialect, cols[ci0])
+					ci0 += 1
+				}
 				sb.AppendByte(b')')
 			}
 		}
@@ -240,6 +289,39 @@ def InsertBuilder {
 
 		if self.conflictDoNothing && !useInsertIgnore {
 			sb.Append(" ON CONFLICT DO NOTHING")
+		}
+		if let .Some(sets) = self.conflictSets {
+			let isMysql = match dialect {
+				.Mysql => true
+				_ => false
+			}
+			if isMysql {
+				sb.Append(" ON DUPLICATE KEY UPDATE ")
+			} else {
+				sb.Append(" ON CONFLICT (")
+				if let .Some(cCols) = self.conflictCols {
+					var cci: I64 = 0
+					for cci < cCols.Len() {
+						if cci > 0 {
+							sb.Append(", ")
+						}
+						try AppendIdent(sb, dialect, cCols[cci])
+						cci += 1
+					}
+				}
+				sb.Append(") DO UPDATE SET ")
+			}
+			var ui: I64 = 0
+			for ui < sets.Len() {
+				if ui > 0 {
+					sb.Append(", ")
+				}
+				let clause = sets[ui]
+				try AppendIdent(sb, dialect, clause.column)
+				sb.Append(" = ")
+				try AppendBoundParam(sb, params, dialect, limits, clause.value)
+				ui += 1
+			}
 		}
 		if let .Some(ret) = self.returning {
 			if ret.Len() > 0 {

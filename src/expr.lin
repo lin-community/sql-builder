@@ -42,6 +42,43 @@ def OrderBy {
 	pub fun Column(column: String) -> OrderBy {
 		OrderBy{ column: column; descending: false }
 	}
+
+	/// Constructs an `OrderBy` after strictly whitelisting `dir` (`"ASC"` or `"DESC"`, case-insensitive ASCII).
+	pub fun ParseDir(column: String, dir: String) -> OrderBy ! SqlBuilderError {
+		try ValidateIdentBytes(column.Bytes())
+		let b = dir.Bytes()
+		let n = b.Len()
+		if n == 3 {
+			let c0 = b[0] | 0x20u8
+			let c1 = b[1] | 0x20u8
+			let c2 = b[2] | 0x20u8
+			if c0 == b'a' && c1 == b's' && c2 == b'c' {
+				return .Ok(OrderBy{ column: column; descending: false })
+			}
+		} else if n == 4 {
+			let c0 = b[0] | 0x20u8
+			let c1 = b[1] | 0x20u8
+			let c2 = b[2] | 0x20u8
+			let c3 = b[3] | 0x20u8
+			if c0 == b'd' && c1 == b'e' && c2 == b's' && c3 == b'c' {
+				return .Ok(OrderBy{ column: column; descending: true })
+			}
+		}
+		.Err(SqlBuilderError.InvalidIdentifier("sql-builder: ORDER BY direction must be ASC or DESC"))
+	}
+}
+
+/// A single Common Table Expression (`WITH <name> AS (<query>)`).
+pub struct CteClause {
+	pub name: String
+	pub query: SelectBuilder
+}
+
+def CteClause {
+	/// Creates a CTE binding `name` to `query`.
+	pub fun New(name: String, query: SelectBuilder) -> CteClause {
+		CteClause{ name: name; query: query }
+	}
 }
 
 /// A single JOIN clause rendered as `<kind> <table> ON <left> = <right>`.
@@ -233,6 +270,7 @@ fun AppendCond(
 		}
 		.In(col, values) => {
 			if values.Len() == 0 {
+				try ValidateIdentBytes(col.Bytes())
 				sb.Append("1 = 0")
 			} else {
 				try AppendIdent(sb, dialect, col)
@@ -250,6 +288,7 @@ fun AppendCond(
 		}
 		.NotIn(col, values) => {
 			if values.Len() == 0 {
+				try ValidateIdentBytes(col.Bytes())
 				sb.Append("1 = 1")
 			} else {
 				try AppendIdent(sb, dialect, col)
@@ -318,9 +357,13 @@ fun AppendCond(
 			}
 		}
 		.NotOf(items) => {
-			sb.Append("NOT (")
-			try AppendCondList(sb, params, dialect, limits, depth, items)
-			sb.Append(")")
+			if items.Len() == 0 {
+				sb.Append("1 = 0")
+			} else {
+				sb.Append("NOT (")
+				try AppendCondList(sb, params, dialect, limits, depth, items)
+				sb.Append(")")
+			}
 		}
 		.RawUnsafe(raw, rawParams) => {
 			if raw.Len() > limits.maxSqlBytes {

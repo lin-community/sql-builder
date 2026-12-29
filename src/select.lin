@@ -1,6 +1,7 @@
 //! Fluent, immutable `SelectBuilder` rendering parameterized SELECT queries for all dialects.
 
 pub struct SelectBuilder {
+	ctes: ?List[CteClause]
 	table: String
 	columns: ?List[String]
 	distinct: Bool
@@ -19,6 +20,7 @@ def SelectBuilder {
 	/// Creates an empty SELECT builder (zero heap allocations until clauses are added).
 	pub fun New() -> SelectBuilder {
 		SelectBuilder{
+			ctes: .None
 			table: ""
 			columns: .None
 			distinct: false
@@ -31,6 +33,13 @@ def SelectBuilder {
 			offset: .None
 			forUpdate: false
 		}
+	}
+
+	/// Appends a Common Table Expression (`WITH <name> AS (<query>)`).
+	pub fun With(self, name: String, query: SelectBuilder) -> SelectBuilder {
+		var b = self
+		b.ctes = AppendOneOpt[CteClause](self.ctes, CteClause.New(name, query))
+		b
 	}
 
 	/// Sets the FROM table (single identifier or `table` alias-free qualified name).
@@ -144,6 +153,12 @@ def SelectBuilder {
 		self.OrderBy(OrderBy.Desc(column))
 	}
 
+	/// Appends an ORDER BY column after strictly whitelisting `dir` (`ASC`/`DESC` only).
+	pub fun OrderByDir(self, column: String, dir: String) -> SelectBuilder ! SqlBuilderError {
+		let spec = try OrderBy.ParseDir(column, dir)
+		.Ok(self.OrderBy(spec))
+	}
+
 	/// Sets `LIMIT n`.
 	pub fun Limit(self, n: I64) -> SelectBuilder {
 		var b = self
@@ -254,6 +269,33 @@ fun AppendSelectInto(
 	try CheckColumnBudget(orderLen, limits)
 	if joinLen > limits.maxJoins {
 		return .Err(SqlBuilderError.LimitExceeded("sql-builder: join limit exceeded (max " + limits.maxJoins.ToString() + ")"))
+	}
+
+	let cteLen = OptListLen[CteClause](builder.ctes)
+	if cteLen > limits.maxJoins {
+		return .Err(SqlBuilderError.LimitExceeded("sql-builder: CTE limit exceeded (max " + limits.maxJoins.ToString() + ")"))
+	}
+	if let .Some(ctes) = builder.ctes {
+		if ctes.Len() > 0 {
+			if depth + 1 > limits.maxSubqueryDepth {
+				return .Err(SqlBuilderError.LimitExceeded("sql-builder: subquery depth limit exceeded (max " + limits.maxSubqueryDepth.ToString() + ")"))
+			}
+			sb.Append("WITH ")
+			var ci: I64 = 0
+			let cn = ctes.Len()
+			for ci < cn {
+				if ci > 0 {
+					sb.Append(", ")
+				}
+				let cte = ctes[ci]
+				try AppendIdent(sb, dialect, cte.name)
+				sb.Append(" AS (")
+				try AppendSelectInto(sb, params, dialect, limits, cte.query, depth + 1)
+				sb.AppendByte(b')')
+				ci += 1
+			}
+			sb.AppendByte(b' ')
+		}
 	}
 
 	sb.Append("SELECT ")

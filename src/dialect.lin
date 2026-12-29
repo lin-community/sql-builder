@@ -114,6 +114,13 @@ fun AppendIdentBytes(sb: StringBuilder, dialect: Dialect, bytes: Slice[U8]) -> U
 					errKind = 3
 					break
 				}
+				if i + 1 < n {
+					let next = p[i + 1]
+					if (b == b'-' && next == b'-') || (b == b'/' && next == b'*') || (b == b'*' && next == b'/') {
+						errKind = 6
+						break
+					}
+				}
 				if b == b'.' {
 					if segLen == 0 {
 						errKind = 4
@@ -149,6 +156,9 @@ fun AppendIdentBytes(sb: StringBuilder, dialect: Dialect, bytes: Slice[U8]) -> U
 	}
 	if errKind == 5 {
 		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier supports at most 2 segments"))
+	}
+	if errKind == 6 {
+		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains SQL comment sequence"))
 	}
 
 	if !hasQuote {
@@ -201,6 +211,55 @@ fun AppendIdentBytes(sb: StringBuilder, dialect: Dialect, bytes: Slice[U8]) -> U
 /// escaped SQL-standard style (`""` for PostgreSQL/SQLite, `` `` `` for MySQL).
 fun AppendIdent(sb: StringBuilder, dialect: Dialect, name: String) -> Unit ! SqlBuilderError {
 	AppendIdentBytes(sb, dialect, name.Bytes())
+}
+
+/// Validates an identifier without allocating an output string.
+fun ValidateIdentBytes(bytes: Slice[U8]) -> Unit ! SqlBuilderError {
+	let n = bytes.Len()
+	if n == 0 {
+		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier must not be empty"))
+	}
+	if n > MAX_IDENTIFIER_BYTES {
+		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier exceeds 128 bytes"))
+	}
+	var dotPos: I64 = -1
+	var segLen: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == 0u8 {
+			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains NUL byte"))
+		}
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains control character"))
+		}
+		if b == b';' {
+			return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains forbidden character ';'"))
+		}
+		if i + 1 < n {
+			let next = bytes[i + 1]
+			if (b == b'-' && next == b'-') || (b == b'/' && next == b'*') || (b == b'*' && next == b'/') {
+				return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains SQL comment sequence"))
+			}
+		}
+		if b == b'.' {
+			if segLen == 0 {
+				return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains an empty segment"))
+			}
+			if dotPos >= 0 {
+				return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier supports at most 2 segments"))
+			}
+			dotPos = i
+			segLen = 0
+		} else {
+			segLen += 1
+		}
+		i += 1
+	}
+	if segLen == 0 {
+		return .Err(SqlBuilderError.InvalidIdentifier("sql-builder: identifier contains an empty segment"))
+	}
+	.Ok(.())
 }
 
 /// Validates and dialect-quotes `name` (a single identifier or `table.column`).

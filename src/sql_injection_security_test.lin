@@ -1,0 +1,432 @@
+//! Dedicated SQL Injection, Identifier Escaping & Structural Parity Security Suite.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+/// Verifies PostgreSQL `$1..$N` placeholders appear strictly contiguously in order with zero gaps/duplicates.
+fun AssertPostgresContiguousPlaceholders(t: ^testing.Test, sql: String, expectedCount: I64) {
+	let bytes = sql.Bytes()
+	let n = bytes.Len()
+	let seen = List[I64].WithCapacity(expectedCount)
+	var i: I64 = 0
+	for i < n {
+		if bytes[i] == b'$' {
+			var j = i + 1
+			var num: I64 = 0
+			var digits: I64 = 0
+			for j < n && bytes[j] >= b'0' && bytes[j] <= b'9' {
+				num = num * 10 + (bytes[j] - b'0') as I64
+				digits += 1
+				j += 1
+			}
+			t.Assert(digits > 0, "bare '$' without parameter index in SQL: " + sql)
+			seen.Push(num)
+			i = j
+			continue
+		}
+		i += 1
+	}
+	t.Equal(seen.Len(), expectedCount, "placeholder count mismatch in SQL: " + sql)
+	var k: I64 = 0
+	for k < expectedCount {
+		t.Equal(seen[k], k + 1, "expected contiguous $" + (k + 1).ToString() + " in SQL: " + sql)
+		k += 1
+	}
+}
+
+/// Counts `?` placeholders in MySQL / SQLite SQL.
+fun CountQuestionPlaceholders(sql: String) -> I64 {
+	let bytes = sql.Bytes()
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < bytes.Len() {
+		if bytes[i] == b'?' {
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
+fun AssertDialectPlaceholderParity(t: ^testing.Test, dialect: Dialect, built: BuiltSql, expectedCount: I64) {
+	t.Equal(built.params.Len(), expectedCount, "bound param count mismatch")
+	match dialect {
+		.Postgres => AssertPostgresContiguousPlaceholders(t, built.sql, expectedCount)
+		.Mysql | .Sqlite => t.Equal(
+			CountQuestionPlaceholders(built.sql),
+			expectedCount,
+			"question placeholder count mismatch",
+		)
+	}
+}
+
+@Test
+fun TestSecurityUserValuesAlwaysBindAcrossAllDialects(t: ^testing.Test) {
+	let payloads: List[String] = [
+		"' OR '1'='1",
+		"admin'--",
+		"'; DROP TABLE users; --",
+		"1 UNION SELECT password FROM secrets--",
+		"x' /* comment */ OR 1=1",
+		"line1\nDROP TABLE audit;\r\n--",
+		"null\0byte'injection",
+		#""double"`backtick`'single';"#,
+	]
+	let dialects: List[Dialect] = [.Postgres, .Mysql, .Sqlite]
+
+	var di: I64 = 0
+	for di < dialects.Len() {
+		let dialect = dialects[di]
+		var pi: I64 = 0
+		for pi < payloads.Len() {
+			let evil = payloads[pi]
+
+			// SELECT with Eq, Ne, Like, Between, In, Or, Having
+			let sel = t.AssertOk(SelectBuilder.New()
+				.From("users")
+				.Columns(["id", "name"])
+				.WhereEqText("name", evil)
+				.Where(Cond.Ne("bio", SqlParam.Text(evil)))
+				.Where(Cond.Like("email", SqlParam.Text(evil)))
+				.Where(Cond.Between("token", SqlParam.Text(evil), SqlParam.Text(evil)))
+				.WhereIn("tag", [SqlParam.Text(evil)])
+				.Having(Cond.Gt("note", SqlParam.Text(evil)))
+				.Build(dialect))
+			t.Assert(!sel.sql.Contains(evil), "SELECT leaked payload in " + dialect.Name())
+			t.Assert(!sel.sql.Contains("DROP TABLE"), "SELECT leaked DROP TABLE")
+			t.Assert(!sel.sql.Contains("UNION SELECT"), "SELECT leaked UNION SELECT")
+			AssertDialectPlaceholderParity(t, dialect, sel, 7)
+
+			// INSERT + UPSERT
+			let ins = t.AssertOk(InsertBuilder.New()
+				.Into("users")
+				.Columns(["name", "bio"])
+				.Value([SqlParam.Text(evil), SqlParam.Text(evil)])
+				.OnConflictDoUpdate(["name"], [SetClause.New("bio", SqlParam.Text(evil))])
+				.Build(dialect))
+			t.Assert(!ins.sql.Contains(evil), "UPSERT leaked payload in " + dialect.Name())
+			t.Assert(!ins.sql.Contains("DROP TABLE"), "UPSERT leaked DROP TABLE")
+			AssertDialectPlaceholderParity(t, dialect, ins, 3)
+
+			// UPDATE
+			let upd = t.AssertOk(UpdateBuilder.New()
+				.Table("users")
+				.Set("bio", SqlParam.Text(evil))
+				.WhereEqText("name", evil)
+				.Build(dialect))
+			t.Assert(!upd.sql.Contains(evil), "UPDATE leaked payload in " + dialect.Name())
+			AssertDialectPlaceholderParity(t, dialect, upd, 2)
+
+			// DELETE
+			let del = t.AssertOk(DeleteBuilder.New().From("users").WhereEqText("name", evil).Build(dialect))
+			t.Assert(!del.sql.Contains(evil), "DELETE leaked payload in " + dialect.Name())
+			AssertDialectPlaceholderParity(t, dialect, del, 1)
+
+			pi += 1
+		}
+		di += 1
+	}
+}
+
+@Test
+fun TestSecurityIdentifierQuotingEscapingAndInjectionRejection(t: ^testing.Test) {
+	// 1. Embedded quotes are strictly SQL-standard escaped per dialect.
+	t.Equal(t.AssertOk(QuoteIdent(.Postgres, #"weird"name"#)), #""weird""name""#)
+	t.Equal(t.AssertOk(QuoteIdent(.Sqlite, #"weird"name"#)), #""weird""name""#)
+	t.Equal(t.AssertOk(QuoteIdent(.Mysql, "weird`name")), "`weird``name`")
+
+	// 2. Hostile identifiers MUST fail closed across every dialect and clause position.
+	let hostileIdents: List[String] = [
+		"", "users; DROP TABLE users;--", "users;DROP", "users--", "users--comment",
+		"users/*comment*/", "users*/", "users/*nested", "users\0admin", "users\nDROP TABLE x",
+		"users\r\nSELECT 1", "users\tbad", "users\x7Fdel", ".leading_dot", "trailing_dot.", "a..b",
+		"a.b.c",
+	]
+	let dialects: List[Dialect] = [.Postgres, .Mysql, .Sqlite]
+
+	var di: I64 = 0
+	for di < dialects.Len() {
+		let d = dialects[di]
+		var hi: I64 = 0
+		for hi < hostileIdents.Len() {
+			let bad = hostileIdents[hi]
+			let qErr = t.AssertErr(QuoteIdent(d, bad))
+			t.Equal(qErr.kind.ToString(), "invalid identifier")
+
+			// Table name in SELECT / INSERT / UPDATE / DELETE
+			t.Equal(t.AssertErr(SelectBuilder.New().From(bad).Build(d)).kind.ToString(), if bad.Len() == 0 {
+				"empty query"
+			} else {
+				"invalid identifier"
+			})
+			t.Equal(
+				t.AssertErr(SelectBuilder.New().From("users").Column(bad).Build(d)).kind.ToString(),
+				"invalid identifier",
+			)
+			t.Equal(
+				t.AssertErr(SelectBuilder.New().From("users").WhereEqInt(bad, 1).Build(d))
+					.kind
+					.ToString(),
+				"invalid identifier",
+			)
+			t.Equal(
+				t.AssertErr(SelectBuilder.New().From("users").GroupBy([bad]).Build(d))
+					.kind
+					.ToString(),
+				"invalid identifier",
+			)
+			t.Equal(
+				t.AssertErr(SelectBuilder.New().From("users").OrderByAsc(bad).Build(d))
+					.kind
+					.ToString(),
+				"invalid identifier",
+			)
+			t.Equal(
+				t.AssertErr(SelectBuilder.New().From("users").Join(.Inner, bad, "a.id", "users.id").Build(d))
+					.kind
+					.ToString(),
+				"invalid identifier",
+			)
+			t.Equal(
+				t.AssertErr(SelectBuilder.New().From("users").With(bad, SelectBuilder.New().From("t")).Build(d))
+					.kind
+					.ToString(),
+				"invalid identifier",
+			)
+			t.Equal(
+				t.AssertErr(InsertBuilder.New().Into("users").Columns([bad]).Value([SqlParam.Int(1)]).Build(d))
+					.kind
+					.ToString(),
+				"invalid identifier",
+			)
+			t.Equal(
+				t.AssertErr(UpdateBuilder.New()
+					.Table("users")
+					.Set(bad, SqlParam.Int(1))
+					.WhereEqInt("id", 1)
+					.Build(d)).kind.ToString(),
+				"invalid identifier",
+			)
+			hi += 1
+		}
+		di += 1
+	}
+
+	// INSERT columns must NEVER emit unquoted wildcard '*' (only SELECT / RETURNING allow bare '*').
+	let starIns = t.AssertOk(InsertBuilder.New().Into("users").Columns(["*"]).Value([SqlParam.Int(1)]).Build(.Postgres))
+	t.Equal(starIns.sql, #"INSERT INTO "users" ("*") VALUES ($1)"#)
+}
+
+@Test
+fun TestSecurityEmptyInNotInNotOfAndNegativeLimitOffset(t: ^testing.Test) {
+	let empty: List[SqlParam] = []
+	let dialects: List[Dialect] = [.Postgres, .Mysql, .Sqlite]
+
+	var di: I64 = 0
+	for di < dialects.Len() {
+		let d = dialects[di]
+		// WHERE IN () -> safe `1 = 0`, NEVER malformed `IN ()`
+		let inRes = t.AssertOk(SelectBuilder.New().From("users").WhereIn("id", empty).Build(d))
+		t.Assert(!inRes.sql.Contains("IN ()"), "must never emit malformed IN ()")
+		t.Assert(inRes.sql.Contains("WHERE 1 = 0"), "empty IN must emit 1 = 0")
+		AssertDialectPlaceholderParity(t, d, inRes, 0)
+
+		// WHERE NOT IN () -> safe `1 = 1`, NEVER malformed `NOT IN ()`
+		let notInRes = t.AssertOk(SelectBuilder.New().From("users").WhereNotIn("id", empty).Build(d))
+		t.Assert(!notInRes.sql.Contains("NOT IN ()"), "must never emit malformed NOT IN ()")
+		t.Assert(notInRes.sql.Contains("WHERE 1 = 1"), "empty NOT IN must emit 1 = 1")
+		AssertDialectPlaceholderParity(t, d, notInRes, 0)
+
+		// Malicious column with empty IN / NOT IN MUST STILL FAIL CLOSED!
+		let evilIn = t.AssertErr(SelectBuilder.New().From("users").WhereIn("id; DROP TABLE users;--", empty).Build(d))
+		t.Equal(evilIn.kind.ToString(), "invalid identifier")
+		let evilNotIn = t.AssertErr(SelectBuilder.New().From("users").WhereNotIn("id--evil", empty).Build(d))
+		t.Equal(evilNotIn.kind.ToString(), "invalid identifier")
+
+		// Empty Cond.NotOf([]) -> safe `1 = 0`, NEVER malformed `NOT ()`
+		let emptyNot = t.AssertOk(SelectBuilder.New().From("users").Where(Cond.NotOf([])).Build(d))
+		t.Assert(!emptyNot.sql.Contains("NOT ()"), "must never emit malformed NOT ()")
+		t.Assert(emptyNot.sql.Contains("WHERE 1 = 0"))
+
+		// Negative LIMIT / OFFSET strictly rejected; 0 allowed
+		t.Equal(t.AssertErr(SelectBuilder.New().From("users").Limit(-1).Build(d)).kind.ToString(), "limit exceeded")
+		t.Equal(
+			t.AssertErr(SelectBuilder.New().From("users").Limit(-9223372036854775807 - 1).Build(d))
+				.kind
+				.ToString(),
+			"limit exceeded",
+		)
+		t.Equal(t.AssertErr(SelectBuilder.New().From("users").Offset(-1).Build(d)).kind.ToString(), "limit exceeded")
+		t.Equal(
+			t.AssertErr(SelectBuilder.New().From("users").Offset(-9223372036854775807 - 1).Build(d))
+				.kind
+				.ToString(),
+			"limit exceeded",
+		)
+		let zeroLim = t.AssertOk(SelectBuilder.New().From("users").Limit(0).Offset(0).Build(d))
+		t.Assert(zeroLim.sql.Contains("LIMIT 0 OFFSET 0"))
+
+		di += 1
+	}
+}
+
+@Test
+fun TestSecurityOrderByDirectionWhitelist(t: ^testing.Test) {
+	// Valid directions (ASCII case-insensitive)
+	let asc = t.AssertOk(OrderBy.ParseDir("created_at", "ASC"))
+	t.Equal(asc.descending, false)
+	let ascLo = t.AssertOk(OrderBy.ParseDir("created_at", "asc"))
+	t.Equal(ascLo.descending, false)
+	let desc = t.AssertOk(OrderBy.ParseDir("created_at", "DESC"))
+	t.Equal(desc.descending, true)
+	let descMixed = t.AssertOk(OrderBy.ParseDir("users.id", "DeSc"))
+	t.Equal(descMixed.descending, true)
+
+	let built = t.AssertOk(t.AssertOk(SelectBuilder.New().From("users").OrderByDir("created_at", "desc")).Build(.Postgres))
+	t.Equal(built.sql, #"SELECT * FROM "users" ORDER BY "created_at" DESC"#)
+
+	// Hostile / non-whitelisted directions MUST fail closed
+	let badDirs: List[String] = [
+		"", "ASC; DROP TABLE users;--", "DESC --", "ASC NULLS FIRST", "RANDOM()", "1", "ASCENDING",
+		"DESC\nDROP TABLE x", " ASC ",
+	]
+	var i: I64 = 0
+	for i < badDirs.Len() {
+		let err = t.AssertErr(OrderBy.ParseDir("created_at", badDirs[i]))
+		t.Equal(err.kind.ToString(), "invalid identifier")
+		i += 1
+	}
+
+	// Hostile column with valid direction MUST also fail closed
+	let badColErr = t.AssertErr(OrderBy.ParseDir("id; DROP TABLE users", "ASC"))
+	t.Equal(badColErr.kind.ToString(), "invalid identifier")
+}
+
+@Test
+fun TestSecurityComplexCteJoinSubqueryUpsertPlaceholderParity(t: ^testing.Test) {
+	// CTE #1 (2 params) + CTE #2 (1 param) + JOIN + WHERE (2 params) + InSubquery (2 params) + Exists (1 param) + HAVING (1 param) = 9 params total!
+	let cte1 = SelectBuilder.New()
+		.From("orders")
+		.Columns(["user_id", "total"])
+		.WhereEqInt("tenant_id", 10)
+		.Where(Cond.Gt("total", SqlParam.Int(500)))
+	let cte2 = SelectBuilder.New()
+		.From("vip_tiers")
+		.Columns(["tier_id"])
+		.WhereEqText("code", "gold")
+	let inSub = SelectBuilder.New()
+		.From("memberships")
+		.Column("user_id")
+		.WhereEqInt("tenant_id", 10)
+		.WhereEqText("status", "active")
+	let existsSub = SelectBuilder.New()
+		.From("invoices")
+		.Column("id")
+		.Where(Cond.Gte("amount", SqlParam.Int(100)))
+
+	let complex = SelectBuilder.New()
+		.With("big_orders", cte1)
+		.With("gold_tiers", cte2)
+		.From("users")
+		.Columns(["users.id", "big_orders.total"])
+		.Join(.Inner, "big_orders", "big_orders.user_id", "users.id")
+		.WhereEqInt("users.tenant_id", 10)
+		.Where(Cond.Like("users.email", SqlParam.Text("%@acme.io")))
+		.Where(Cond.InSubquery("users.id", inSub))
+		.Where(Cond.Exists(existsSub))
+		.GroupBy(["users.id", "big_orders.total"])
+		.Having(Cond.Gt("big_orders.total", SqlParam.Int(1000)))
+		.OrderByDesc("big_orders.total")
+		.Limit(25)
+		.Offset(50)
+
+	let dialects: List[Dialect] = [.Postgres, .Mysql, .Sqlite]
+	var di: I64 = 0
+	for di < dialects.Len() {
+		let d = dialects[di]
+		let built = t.AssertOk(complex.Build(d))
+		t.Assert(built.sql.StartsWith("WITH "), "must render WITH CTE header")
+		AssertDialectPlaceholderParity(t, d, built, 9)
+		di += 1
+	}
+
+	// Verify exact PostgreSQL SQL with contiguous $1..$9
+	let pgComplex = t.AssertOk(complex.Build(.Postgres))
+	t.Assert(pgComplex.sql.Contains(#"WITH "big_orders" AS (SELECT "user_id", "total" FROM "orders" WHERE "tenant_id" = $1 AND "total" > $2)"#))
+	t.Assert(pgComplex.sql.Contains(#""gold_tiers" AS (SELECT "tier_id" FROM "vip_tiers" WHERE "code" = $3)"#))
+	t.Assert(pgComplex.sql.Contains(#"HAVING "big_orders"."total" > $9"#))
+
+	// UPSERT placeholder numbering parity across 2 rows (4 params) + 2 DO UPDATE SET params = 6 contiguous params ($1..$6)!
+	let upsert = InsertBuilder.New()
+		.Into("users")
+		.Columns(["id", "name"])
+		.Value([SqlParam.Int(1), SqlParam.Text("Alice")])
+		.Value([SqlParam.Int(2), SqlParam.Text("Bob")])
+		.OnConflictDoUpdate(["id"], [
+			SetClause.New("name", SqlParam.Text("Updated")),
+			SetClause.New("updated_by", SqlParam.Int(99)),
+		])
+		.Returning(["id", "name"])
+
+	let pgUpsert = t.AssertOk(upsert.Build(.Postgres))
+	t.Equal(
+		pgUpsert.sql,
+		#"INSERT INTO "users" ("id", "name") VALUES ($1, $2), ($3, $4) ON CONFLICT ("id") DO UPDATE SET "name" = $5, "updated_by" = $6 RETURNING "id", "name""#,
+	)
+	AssertDialectPlaceholderParity(t, .Postgres, pgUpsert, 6)
+
+	let myUpsert = t.AssertOk(upsert.Build(.Mysql))
+	t.Equal(
+		myUpsert.sql,
+		"INSERT INTO `users` (`id`, `name`) VALUES (?, ?), (?, ?) ON DUPLICATE KEY UPDATE `name` = ?, `updated_by` = ? RETURNING `id`, `name`",
+	)
+	AssertDialectPlaceholderParity(t, .Mysql, myUpsert, 6)
+
+	let sqUpsert = t.AssertOk(upsert.Build(.Sqlite))
+	t.Equal(
+		sqUpsert.sql,
+		#"INSERT INTO "users" ("id", "name") VALUES (?, ?), (?, ?) ON CONFLICT ("id") DO UPDATE SET "name" = ?, "updated_by" = ? RETURNING "id", "name""#,
+	)
+	AssertDialectPlaceholderParity(t, .Sqlite, sqUpsert, 6)
+
+	// UPSERT validation: empty conflict cols (Postgres/SQLite), empty sets, hostile conflict/set cols, maxParams overflow
+	t.Equal(
+		t.AssertErr(InsertBuilder.New()
+			.Into("users")
+			.Columns(["id"])
+			.Value([SqlParam.Int(1)])
+			.OnConflictDoUpdate([], [SetClause.New("name", SqlParam.Text("x"))])
+			.Build(.Postgres)).kind.ToString(),
+		"empty set",
+	)
+	t.Equal(
+		t.AssertErr(InsertBuilder.New()
+			.Into("users")
+			.Columns(["id"])
+			.Value([SqlParam.Int(1)])
+			.OnConflictDoUpdate(["id"], [])
+			.Build(.Postgres)).kind.ToString(),
+		"empty set",
+	)
+	t.Equal(
+		t.AssertErr(InsertBuilder.New()
+			.Into("users")
+			.Columns(["id"])
+			.Value([SqlParam.Int(1)])
+			.OnConflictDoUpdate(["id;DROP"], [SetClause.New("name", SqlParam.Text("x"))])
+			.Build(.Postgres)).kind.ToString(),
+		"invalid identifier",
+	)
+	t.Equal(
+		t.AssertErr(InsertBuilder.New()
+			.Into("users")
+			.Columns(["id"])
+			.Value([SqlParam.Int(1)])
+			.OnConflictDoUpdate(["id"], [SetClause.New("name--evil", SqlParam.Text("x"))])
+			.Build(.Postgres)).kind.ToString(),
+		"invalid identifier",
+	)
+	let tightLimits = SqlLimits{ maxParams: 5 }
+	t.Equal(t.AssertErr(upsert.BuildWith(.Postgres, tightLimits)).kind.ToString(), "limit exceeded")
+}
