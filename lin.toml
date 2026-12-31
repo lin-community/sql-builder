@@ -1,7 +1,7 @@
 [package]
 name = "sql-builder"
-version = "0.1.4"
-lin = ">=0.21.0"
+version = "0.1.5"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin zero-dependency type-safe SQL query builder (SELECT/INSERT/UPDATE/DELETE/JOIN/subquery) and deterministic versioned migration planner for PostgreSQL, MySQL, and SQLite."
 description_zh = "纯 Lin 零依赖的类型安全 SQL 查询构建器（SELECT/INSERT/UPDATE/DELETE/JOIN/子查询）与确定性版本化迁移规划器，对齐 PostgreSQL、MySQL 与 SQLite 三种方言。"
