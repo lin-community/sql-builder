@@ -1,0 +1,237 @@
+//! Deterministic sorting, duplicate detection, and binary search helpers for versioned migrations.
+
+fun CloneMigrations(items: List[Migration]) -> List[Migration] {
+	let out = List[Migration].WithCapacity(items.Len())
+	out.AppendSlice(items.AsSlice())
+	out
+}
+
+/// Sorts `migrations` ascending by version with O(n) fast paths for already-ascending and reverse-sorted
+/// inputs, falling back to in-place O(n log n) heapsort (zero auxiliary allocations).
+fun SortMigrationsAsc(items: List[Migration]) -> List[Migration] {
+	let n = items.Len()
+	if n <= 1 {
+		return CloneMigrations(items)
+	}
+	var isAsc = true
+	var isDesc = true
+	var k: I64 = 1
+	for k < n {
+		let prev = items[k - 1].version
+		let cur = items[k].version
+		if prev > cur {
+			isAsc = false
+		}
+		if prev < cur {
+			isDesc = false
+		}
+		if !isAsc && !isDesc {
+			break
+		}
+		k += 1
+	}
+	if isAsc {
+		return CloneMigrations(items)
+	}
+	if isDesc {
+		let out = List[Migration].WithCapacity(n)
+		var ri = n - 1
+		for ri >= 0 {
+			out.Push(items[ri])
+			ri -= 1
+		}
+		return out
+	}
+	let out = CloneMigrations(items)
+	var start = n >> 1
+	for start > 0 {
+		start -= 1
+		var root = start
+		for true {
+			let left = (root << 1) + 1
+			if left >= n {
+				break
+			}
+			var swapIdx = root
+			if out[swapIdx].version < out[left].version {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < n && out[swapIdx].version < out[right].version {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let tmp = out[root]
+			out.Set(root, out[swapIdx])
+			out.Set(swapIdx, tmp)
+			root = swapIdx
+		}
+	}
+	var end = n - 1
+	for end > 0 {
+		let tmp = out[end]
+		out.Set(end, out[0])
+		out.Set(0, tmp)
+		var root: I64 = 0
+		for true {
+			let left = (root << 1) + 1
+			if left >= end {
+				break
+			}
+			var swapIdx = root
+			if out[swapIdx].version < out[left].version {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < end && out[swapIdx].version < out[right].version {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let t2 = out[root]
+			out.Set(root, out[swapIdx])
+			out.Set(swapIdx, t2)
+			root = swapIdx
+		}
+		end -= 1
+	}
+	out
+}
+
+fun CloneApplied(items: List[AppliedMigration]) -> List[AppliedMigration] {
+	let out = List[AppliedMigration].WithCapacity(items.Len())
+	out.AppendSlice(items.AsSlice())
+	out
+}
+
+/// In-place O(n log n) heapsort of `applied` by version (ascending or descending).
+fun SortAppliedByVersion(items: List[AppliedMigration], descending: Bool) -> List[AppliedMigration] {
+	let out = CloneApplied(items)
+	let n = out.Len()
+	if n <= 1 {
+		return out
+	}
+	var start = n >> 1
+	for start > 0 {
+		start -= 1
+		var root = start
+		for true {
+			let left = (root << 1) + 1
+			if left >= n {
+				break
+			}
+			var swapIdx = root
+			let leftBetter = if descending {
+				out[swapIdx].version > out[left].version
+			} else {
+				out[swapIdx].version < out[left].version
+			}
+			if leftBetter {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < n {
+				let rightBetter = if descending {
+					out[swapIdx].version > out[right].version
+				} else {
+					out[swapIdx].version < out[right].version
+				}
+				if rightBetter {
+					swapIdx = right
+				}
+			}
+			if swapIdx == root {
+				break
+			}
+			let tmp = out[root]
+			out.Set(root, out[swapIdx])
+			out.Set(swapIdx, tmp)
+			root = swapIdx
+		}
+	}
+	var end = n - 1
+	for end > 0 {
+		let tmp = out[end]
+		out.Set(end, out[0])
+		out.Set(0, tmp)
+		var root: I64 = 0
+		for true {
+			let left = (root << 1) + 1
+			if left >= end {
+				break
+			}
+			var swapIdx = root
+			let leftBetter = if descending {
+				out[swapIdx].version > out[left].version
+			} else {
+				out[swapIdx].version < out[left].version
+			}
+			if leftBetter {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < end {
+				let rightBetter = if descending {
+					out[swapIdx].version > out[right].version
+				} else {
+					out[swapIdx].version < out[right].version
+				}
+				if rightBetter {
+					swapIdx = right
+				}
+			}
+			if swapIdx == root {
+				break
+			}
+			let t2 = out[root]
+			out.Set(root, out[swapIdx])
+			out.Set(swapIdx, t2)
+			root = swapIdx
+		}
+		end -= 1
+	}
+	out
+}
+
+fun ValidateMigrationList(migrations: List[Migration]) -> List[Migration] ! SqlBuilderError {
+	let sorted = SortMigrationsAsc(migrations)
+	var i: I64 = 1
+	let n = sorted.Len()
+	for i < n {
+		if sorted[i].version == sorted[i - 1].version {
+			return .Err(SqlBuilderError.DuplicateMigration("sql-builder: duplicate migration version " + sorted[i].version.ToString()))
+		}
+		i += 1
+	}
+	.Ok(sorted)
+}
+
+fun FindMigrationIdx(sorted: List[Migration], version: I64, hint: I64) -> I64 {
+	let n = sorted.Len()
+	if hint >= 0 && hint < n {
+		if sorted[hint].version == version {
+			return hint
+		}
+		if hint + 1 < n && sorted[hint + 1].version == version {
+			return hint + 1
+		}
+	}
+	var lo: I64 = 0
+	var hi: I64 = n - 1
+	for lo <= hi {
+		let mid = lo + ((hi - lo) >> 1)
+		let v = sorted[mid].version
+		if v == version {
+			return mid
+		}
+		if v < version {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	-1
+}

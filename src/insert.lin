@@ -1,0 +1,303 @@
+//! Fluent parameterized `INSERT` builder with batch row fast paths and dialect-aware UPSERT.
+
+/// Builder for a parameterized `INSERT` statement (single or batch rows).
+pub struct InsertBuilder {
+	table: String
+	columns: ?List[String]
+	rows: ?List[List[SqlParam]]
+	conflictDoNothing: Bool
+	conflictCols: ?List[String] = .None
+	conflictSets: ?List[SetClause] = .None
+	returning: ?List[String]
+}
+
+def InsertBuilder {
+	/// Creates an empty INSERT builder (zero heap allocations until clauses are added).
+	pub fun New() -> InsertBuilder {
+		InsertBuilder{
+			table: ""
+			columns: .None
+			rows: .None
+			conflictDoNothing: false
+			conflictCols: .None
+			conflictSets: .None
+			returning: .None
+		}
+	}
+
+	/// Sets the target table.
+	pub fun Table(self, table: String) -> InsertBuilder {
+		var b = self
+		b.table = table
+		b
+	}
+
+	/// Alias for `Table`.
+	pub fun Into(self, table: String) -> InsertBuilder {
+		self.Table(table)
+	}
+
+	/// Replaces the target column list.
+	pub fun Columns(self, columns: List[String]) -> InsertBuilder {
+		var b = self
+		b.columns = if columns.Len() == 0 {
+			.None
+		} else {
+			.Some(CloneList[String](columns))
+		}
+		b
+	}
+
+	/// Appends a target column.
+	pub fun Column(self, column: String) -> InsertBuilder {
+		var b = self
+		b.columns = AppendOneOpt[String](self.columns, column)
+		b
+	}
+
+	/// Appends one row of bound values.
+	pub fun Value(self, row: List[SqlParam]) -> InsertBuilder {
+		var b = self
+		b.rows = AppendOneOpt[List[SqlParam]](self.rows, row)
+		b
+	}
+
+	/// Appends a batch of rows of bound values.
+	pub fun Values(self, rows: List[List[SqlParam]]) -> InsertBuilder {
+		var b = self
+		match self.rows {
+			.None => {
+				b.rows = if rows.Len() == 0 {
+					.None
+				} else {
+					.Some(CloneList[List[SqlParam]](rows))
+				}
+			}
+			.Some(existing) => {
+				let merged = List[List[SqlParam]].WithCapacity(existing.Len() + rows.Len())
+				merged.AppendSlice(existing.AsSlice())
+				merged.AppendSlice(rows.AsSlice())
+				b.rows = .Some(merged)
+			}
+		}
+		b
+	}
+
+	/// Adds conflict-ignore semantics: PostgreSQL/SQLite emit `ON CONFLICT DO NOTHING`,
+	/// MySQL emits `INSERT IGNORE INTO`.
+	pub fun OnConflictDoNothing(self) -> InsertBuilder {
+		var b = self
+		b.conflictDoNothing = true
+		b.conflictCols = .None
+		b.conflictSets = .None
+		b
+	}
+
+	/// Adds UPSERT semantics: PostgreSQL/SQLite emit `ON CONFLICT (<conflictCols>) DO UPDATE SET ...`,
+	/// MySQL emits `ON DUPLICATE KEY UPDATE ...`, binding all `sets` values as parameters.
+	pub fun OnConflictDoUpdate(self, conflictCols: List[String], sets: List[SetClause]) -> InsertBuilder {
+		var b = self
+		b.conflictDoNothing = false
+		b.conflictCols = .Some(CloneList[String](conflictCols))
+		b.conflictSets = .Some(CloneList[SetClause](sets))
+		b
+	}
+
+	/// Adds a `RETURNING` column list.
+	pub fun Returning(self, columns: List[String]) -> InsertBuilder {
+		var b = self
+		b.returning = if columns.Len() == 0 {
+			.None
+		} else {
+			.Some(CloneList[String](columns))
+		}
+		b
+	}
+
+	/// Renders the INSERT statement into caller-owned reusable `outSql` and `outParams` buffers
+	/// with default `SqlLimits`.
+	pub fun BuildInto(self, dialect: Dialect, outSql: List[U8], outParams: List[SqlParam]) -> Unit ! SqlBuilderError {
+		self.BuildWithInto(dialect, SqlLimits.Default(), outSql, outParams)
+	}
+
+	/// Renders the INSERT statement into caller-owned reusable `outSql` and `outParams` buffers
+	/// with explicit `limits`.
+	pub fun BuildWithInto(
+		self,
+		dialect: Dialect,
+		limits: SqlLimits,
+		outSql: List[U8],
+		outParams: List[SqlParam],
+	) -> Unit ! SqlBuilderError {
+		outSql.Clear()
+		outParams.Clear()
+		if self.table.Len() == 0 {
+			return .Err(SqlBuilderError.EmptyQuery("sql-builder: INSERT requires Table(name)"))
+		}
+		let rows = match self.rows {
+			.None => return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT requires at least one row"))
+			.Some(rs) => {
+				if rs.Len() == 0 {
+					return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT requires at least one row"))
+				}
+				rs
+			}
+		}
+		let columnCount = OptListLen[String](self.columns)
+		let retCount = OptListLen[String](self.returning)
+		let upsertSetCount = OptListLen[SetClause](self.conflictSets)
+		let upsertColCount = OptListLen[String](self.conflictCols)
+		try CheckColumnBudget(columnCount, limits)
+		try CheckColumnBudget(retCount, limits)
+		try CheckColumnBudget(upsertSetCount, limits)
+		try CheckColumnBudget(upsertColCount, limits)
+
+		let hasUpsert = match self.conflictSets {
+			.Some(_) => true
+			.None => false
+		}
+		let isMysql = match dialect {
+			.Mysql => true
+			_ => false
+		}
+		if hasUpsert {
+			if upsertSetCount == 0 {
+				return .Err(SqlBuilderError.EmptySet("sql-builder: UPSERT requires at least one Set assignment"))
+			}
+			if !isMysql && upsertColCount == 0 {
+				return .Err(SqlBuilderError.EmptySet("sql-builder: ON CONFLICT DO UPDATE requires at least one conflict column"))
+			}
+		}
+
+		let rowCount = rows.Len()
+		let width = if columnCount == 0 {
+			rows[0].Len()
+		} else {
+			columnCount
+		}
+		if width == 0 {
+			return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT rows must contain at least one value"))
+		}
+		var ri: I64 = 0
+		for ri < rowCount {
+			if rows[ri].Len() != width {
+				return .Err(SqlBuilderError.EmptySet("sql-builder: INSERT row width does not match column count"))
+			}
+			ri += 1
+		}
+
+		if rowCount > limits.maxParams / width {
+			return .Err(SqlBuilderError.LimitExceeded("sql-builder: parameter limit exceeded (max " + limits.maxParams.ToString() + ")"))
+		}
+
+		let useInsertIgnore = self.conflictDoNothing && isMysql
+		if useInsertIgnore {
+			outSql.AppendSlice(b"INSERT IGNORE INTO ")
+		} else {
+			outSql.AppendSlice(b"INSERT INTO ")
+		}
+		try AppendIdent(outSql, dialect, self.table)
+		if let .Some(cols) = self.columns {
+			if cols.Len() > 0 {
+				outSql.AppendSlice(b" (")
+				var ci0: I64 = 0
+				let cn0 = cols.Len()
+				for ci0 < cn0 {
+					if ci0 > 0 {
+						outSql.AppendSlice(b", ")
+					}
+					try AppendIdent(outSql, dialect, cols[ci0])
+					ci0 += 1
+				}
+				outSql.Push(b')')
+			}
+		}
+		outSql.AppendSlice(b" VALUES ")
+		AppendInsertValues(outSql, outParams, dialect, rows, width)
+
+		if self.conflictDoNothing && !useInsertIgnore {
+			outSql.AppendSlice(b" ON CONFLICT DO NOTHING")
+		}
+		if let .Some(sets) = self.conflictSets {
+			if isMysql {
+				outSql.AppendSlice(b" ON DUPLICATE KEY UPDATE ")
+			} else {
+				outSql.AppendSlice(b" ON CONFLICT (")
+				if let .Some(cCols) = self.conflictCols {
+					var cci: I64 = 0
+					let ccn = cCols.Len()
+					for cci < ccn {
+						if cci > 0 {
+							outSql.AppendSlice(b", ")
+						}
+						try AppendIdent(outSql, dialect, cCols[cci])
+						cci += 1
+					}
+				}
+				outSql.AppendSlice(b") DO UPDATE SET ")
+			}
+			var ui: I64 = 0
+			let un = sets.Len()
+			for ui < un {
+				if ui > 0 {
+					outSql.AppendSlice(b", ")
+				}
+				let clause = sets[ui]
+				try AppendIdent(outSql, dialect, clause.column)
+				outSql.AppendSlice(b" = ")
+				try AppendBoundParam(outSql, outParams, dialect, limits, clause.value)
+				ui += 1
+			}
+		}
+		if let .Some(ret) = self.returning {
+			if ret.Len() > 0 {
+				outSql.AppendSlice(b" RETURNING ")
+				try AppendColumnList(outSql, dialect, ret)
+			}
+		}
+		try CheckSqlBytes(outSql, limits)
+		.Ok(.())
+	}
+
+	/// Renders the INSERT statement for `dialect` with default `SqlLimits`.
+	pub fun Build(self, dialect: Dialect) -> BuiltSql ! SqlBuilderError {
+		self.BuildWith(dialect, SqlLimits.Default())
+	}
+
+	/// Renders the INSERT statement for `dialect` with explicit `limits`.
+	pub fun BuildWith(self, dialect: Dialect, limits: SqlLimits) -> BuiltSql ! SqlBuilderError {
+		let rowCount = match self.rows {
+			.None => 0
+			.Some(rs) => rs.Len()
+		}
+		let colCount = OptListLen[String](self.columns)
+		let width = if colCount > 0 {
+			colCount
+		} else {
+			match self.rows {
+				.Some(rs) => if rs.Len() > 0 { rs[0].Len() } else { 1 }
+				.None => 1
+			}
+		}
+		let upsertSetCount = OptListLen[SetClause](self.conflictSets)
+		var sqlCap = 96 + rowCount * (width * 6 + 6) + upsertSetCount * 24
+		let maxCap = limits.maxSqlBytes + 64
+		if maxCap > 64 && sqlCap > maxCap {
+			sqlCap = maxCap
+		}
+		if sqlCap < 64 {
+			sqlCap = 64
+		}
+		var paramCap = rowCount * width + upsertSetCount
+		if paramCap > limits.maxParams {
+			paramCap = limits.maxParams
+		}
+		if paramCap < 4 {
+			paramCap = 4
+		}
+		let outSql = List[U8].WithCapacity(sqlCap)
+		let outParams = List[SqlParam].WithCapacity(paramCap)
+		try self.BuildWithInto(dialect, limits, outSql, outParams)
+		.Ok(BuiltSql{ sql: String.FromBytes(outSql.AsSlice()); params: outParams })
+	}
+}

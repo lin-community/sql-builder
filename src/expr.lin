@@ -117,8 +117,7 @@ pub enum Cond {
 	Between(String, SqlParam, SqlParam)
 	And(List[Cond])
 	Or(List[Cond])
-	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-060
-	// Direct recursive enum payloads lose their payload in Lin 0.20.2; box through List.
+	/// Negated condition payload boxed via `List[Cond]` (recursive value enums require indirection per SEM065; preserved for SemVer).
 	NotOf(List[Cond])
 	RawUnsafe(String, List[SqlParam])
 	Subquery(SelectBuilder)

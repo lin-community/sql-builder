@@ -37,14 +37,14 @@
 
 ```toml
 [dependencies]
-"lin-community/sql-builder" = "0.1.2"
+"lin-community/sql-builder" = "0.1.6"
 ```
 
 ```bash
 lin fetch
 ```
 
-要求 Lin `>=0.22.0`。本包为 100% 纯 Lin、零第三方依赖，包源码零 `unsafe`。`0.1.2` 新增单遍 `AppendIdentBytes`、惰性构建列表、模板批量 `INSERT` 与零分配迁移校验和优化。
+要求 Lin `>=0.22.0`。本包为 100% 纯 Lin、零第三方依赖，包源码零 `unsafe`。近期版本包含单遍 `AppendIdentBytes`、零分配 `*Into` API、持久化条件链、栈合并批量 `INSERT` 与模块化 DML/迁移拆分。
 
 ## 快速开始
 
@@ -137,28 +137,30 @@ pub fun Main() {
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## 性能基准
 
-在 `aarch64-macos`（Apple Silicon）上使用 `lin bench . --samples 5 --time 200ms` 实测（`Lin 0.22.0-rc.1`，`0 unsafe`，纯 Lin）：
+在 `aarch64-macos`（Apple Silicon）上使用 `lin bench --opt speed --time 100ms --samples 3 .` 实测（`Lin 0.22.0`，`0.1.6`，`0 unsafe`，纯 Lin）：
 
-| 基准 | `0.1.3` 基线 | `0.1.4` 优化后 | 加速比 | B/op（`0.1.3 -> 0.1.4`） | allocs/op（`0.1.3 -> 0.1.4`） |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchSelectSimple3Params` | 2.9 us | 2.8 us | **1.04x** | 2.1 KB -> 1.4 KB | 14 -> 12 |
-| `BenchSelectSimple3ParamsInto`（零分配） | 2.9 us（分配版） | 1.3 us | **2.23x** | 2.1 KB -> **0 B** | 14 -> **0** |
-| `BenchSelectComplex10Params2Joins` | 9.0 us | 7.5 us | **1.20x** | 5.7 KB -> 3.8 KB | 34 -> 25 |
-| `BenchSelectComplex10Params2JoinsInto`（零分配） | 9.0 us（分配版） | 4.2 us | **2.14x** | 5.7 KB -> **0 B** | 34 -> **0** |
-| `BenchInsertBatch100Rows` | 12.6 us | 9.7 us | **1.30x** | 14.6 KB -> 16.5 KB | 11 -> 11 |
-| `BenchInsertBatch100RowsInto`（零分配） | 12.6 us（分配版） | 6.9 us | **1.83x** | 14.6 KB -> **0 B** | 11 -> **0** |
-| `BenchMigrationPlan100Versions` | 27.9 us | 16.5 us | **1.69x** | 10.5 KB -> 9.6 KB | 10 -> 4 |
+| 基准 | `0.1.6` 中位数 | 均值 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchSelectSimple3Params` | 3.2 us | 3.4 us | 1.4 KB | 12 |
+| `BenchSelectSimple3ParamsInto`（零分配） | 1.4 us | 1.4 us | **0 B** | **0** |
+| `BenchSelectComplex10Params2Joins` | 7.8 us | 7.8 us | 3.8 KB | 25 |
+| `BenchSelectComplex10Params2JoinsInto`（零分配） | 4.6 us | 4.6 us | **0 B** | **0** |
+| `BenchInsertBatch100Rows` | 10.3 us | 10.5 us | 16.5 KB | 11 |
+| `BenchInsertBatch100RowsInto`（零分配） | 7.2 us | 7.2 us | **0 B** | **0** |
+| `BenchMigrationPlan100Versions` | 19.5 us | 19.4 us | 9.6 KB | 4 |
 
 说明：
-- `0.1.4` 移除了最后一个 `unsafe` 块（`1 -> 0 unsafe`），为 `SelectBuilder`/`InsertBuilder`/`UpdateBuilder`/`DeleteBuilder` 新增零分配 `BuildInto`/`BuildWithInto` 与 `PlanUpInto`，引入 O(1) 持久化不可变条件链、栈合并标识符引号与批量 INSERT 行格式化，以及栈位图与合并 SHA-256 迁移规划。
+- `0.1.6` 全面适配 `Lin 0.22.0` GA，将 DML（`insert.lin`、`insert_values.lin`、`update.lin`、`delete.lin`）与迁移规划（`migration.lin`、`migration_checksum.lin`、`migration_sort.lin`）拆分为高内聚无环模块并保持 100% SemVer 兼容（`0 breaking`），全包维持 `0 unsafe`。
+- 完整保留 `SelectBuilder`/`InsertBuilder`/`UpdateBuilder`/`DeleteBuilder` 零分配 `BuildInto`/`BuildWithInto` 与 `PlanUpInto`、O(1) 持久化不可变条件链、栈合并标识符引号与批量 INSERT 行格式化，以及栈位图与合并 SHA-256 迁移规划。
 - 所有基准每次迭代均完整执行标识符校验、引号转义、SQL 注释拦截、预算检查与 SHA-256 校验和验证。
 
 ## Known Limitations（已知限制）

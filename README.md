@@ -37,14 +37,14 @@ All rendered SQL is paired with an ordered `List[SqlParam]` that maps 1:1 to the
 
 ```toml
 [dependencies]
-"lin-community/sql-builder" = "0.1.2"
+"lin-community/sql-builder" = "0.1.6"
 ```
 
 ```bash
 lin fetch
 ```
 
-Requires Lin `>=0.22.0`. This package is 100% pure Lin with zero third-party dependencies and zero `unsafe` in package source. Recent `0.1.2` optimizations include single-pass `AppendIdentBytes`, lazy builder lists, template batch `INSERT`, and zero-alloc migration checksums.
+Requires Lin `>=0.22.0`. This package is 100% pure Lin with zero third-party dependencies and zero `unsafe` in package source. Recent releases include single-pass `AppendIdentBytes`, zero-alloc `*Into` APIs, persistent clause chains, stack-coalesced batch `INSERT`, and modular DML/migration files.
 
 ## Quick Start
 
@@ -137,28 +137,30 @@ pub fun Main() {
 
 ```bash
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## Performance Benchmarks
 
-Measured on `aarch64-macos` (Apple Silicon) with `lin bench . --samples 5 --time 200ms` (`Lin 0.22.0-rc.1`, `0 unsafe`, pure Lin):
+Measured on `aarch64-macos` (Apple Silicon) with `lin bench --opt speed --time 100ms --samples 3 .` (`Lin 0.22.0`, `0.1.6`, `0 unsafe`, pure Lin):
 
-| Benchmark | `0.1.3` Baseline | `0.1.4` Optimized | Speedup | B/op (`0.1.3 -> 0.1.4`) | allocs/op (`0.1.3 -> 0.1.4`) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchSelectSimple3Params` | 2.9 us | 2.8 us | **1.04x** | 2.1 KB -> 1.4 KB | 14 -> 12 |
-| `BenchSelectSimple3ParamsInto` (zero-alloc) | 2.9 us (allocating) | 1.3 us | **2.23x** | 2.1 KB -> **0 B** | 14 -> **0** |
-| `BenchSelectComplex10Params2Joins` | 9.0 us | 7.5 us | **1.20x** | 5.7 KB -> 3.8 KB | 34 -> 25 |
-| `BenchSelectComplex10Params2JoinsInto` (zero-alloc) | 9.0 us (allocating) | 4.2 us | **2.14x** | 5.7 KB -> **0 B** | 34 -> **0** |
-| `BenchInsertBatch100Rows` | 12.6 us | 9.7 us | **1.30x** | 14.6 KB -> 16.5 KB | 11 -> 11 |
-| `BenchInsertBatch100RowsInto` (zero-alloc) | 12.6 us (allocating) | 6.9 us | **1.83x** | 14.6 KB -> **0 B** | 11 -> **0** |
-| `BenchMigrationPlan100Versions` | 27.9 us | 16.5 us | **1.69x** | 10.5 KB -> 9.6 KB | 10 -> 4 |
+| Benchmark | `0.1.6` Median | Mean | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchSelectSimple3Params` | 3.2 us | 3.4 us | 1.4 KB | 12 |
+| `BenchSelectSimple3ParamsInto` (zero-alloc) | 1.4 us | 1.4 us | **0 B** | **0** |
+| `BenchSelectComplex10Params2Joins` | 7.8 us | 7.8 us | 3.8 KB | 25 |
+| `BenchSelectComplex10Params2JoinsInto` (zero-alloc) | 4.6 us | 4.6 us | **0 B** | **0** |
+| `BenchInsertBatch100Rows` | 10.3 us | 10.5 us | 16.5 KB | 11 |
+| `BenchInsertBatch100RowsInto` (zero-alloc) | 7.2 us | 7.2 us | **0 B** | **0** |
+| `BenchMigrationPlan100Versions` | 19.5 us | 19.4 us | 9.6 KB | 4 |
 
 Notes:
-- `0.1.4` removes the last `unsafe` block (`1 -> 0 unsafe`), adds zero-alloc `BuildInto`/`BuildWithInto` across `SelectBuilder`, `InsertBuilder`, `UpdateBuilder`, and `DeleteBuilder` plus `PlanUpInto`, introduces O(1) persistent clause chains, stack-coalesced identifier quoting & batch INSERT row formatting, and stack-bitset + coalesced SHA-256 migration planning.
+- `0.1.6` upgrades fully to `Lin 0.22.0` GA, splits DML (`insert.lin`, `insert_values.lin`, `update.lin`, `delete.lin`) and migration (`migration.lin`, `migration_checksum.lin`, `migration_sort.lin`) into cohesive acyclic modules with 100% SemVer compatibility (`0 breaking`), and keeps zero `unsafe` blocks.
+- Zero-alloc `BuildInto`/`BuildWithInto` across `SelectBuilder`, `InsertBuilder`, `UpdateBuilder`, and `DeleteBuilder` plus `PlanUpInto`, O(1) persistent clause chains, stack-coalesced identifier quoting & batch INSERT row formatting, and stack-bitset + coalesced SHA-256 migration planning all remain intact.
 - All benchmarks enforce full identifier validation, quoting, SQL-comment rejection, limits checks, and SHA-256 checksum verification on every iteration.
 
 ## Known Limitations

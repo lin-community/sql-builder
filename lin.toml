@@ -1,6 +1,6 @@
 [package]
 name = "sql-builder"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin zero-dependency type-safe SQL query builder (SELECT/INSERT/UPDATE/DELETE/JOIN/subquery) and deterministic versioned migration planner for PostgreSQL, MySQL, and SQLite."

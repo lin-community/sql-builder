@@ -1,0 +1,141 @@
+//! Fluent parameterized `DELETE` builder with full-table safety guards.
+
+/// Builder for a parameterized `DELETE` statement. Full-table deletes are rejected unless
+/// `AllowFullTable()` or `UnsafeDeleteWithoutWhere()` is called explicitly.
+pub struct DeleteBuilder {
+	table: String = ""
+	wheres: ?^CondNode = .None
+	allowFullTable: Bool = false
+	returning: ?List[String] = .None
+}
+
+def DeleteBuilder {
+	/// Creates an empty DELETE builder (zero heap allocations until clauses are added).
+	pub fun New() -> DeleteBuilder {
+		DeleteBuilder{}
+	}
+
+	/// Sets the target table.
+	pub fun Table(self, table: String) -> DeleteBuilder {
+		var b = self
+		b.table = table
+		b
+	}
+
+	/// Alias for `Table`.
+	pub fun From(self, table: String) -> DeleteBuilder {
+		self.Table(table)
+	}
+
+	/// Appends a WHERE condition (multiple calls are combined with `AND`).
+	pub fun Where(self, cond: Cond) -> DeleteBuilder {
+		var b = self
+		let nextLen = CondChainLen(self.wheres) + 1
+		b.wheres = .Some(box CondNode{ cond: cond; prev: self.wheres; len: nextLen })
+		b
+	}
+
+	/// Appends `column = value` to WHERE.
+	pub fun WhereEq(self, column: String, value: SqlParam) -> DeleteBuilder {
+		self.Where(Cond.Eq(column, value))
+	}
+
+	/// Appends `column = text` to WHERE.
+	pub fun WhereEqText(self, column: String, value: String) -> DeleteBuilder {
+		self.Where(Cond.Eq(column, SqlParam.Text(value)))
+	}
+
+	/// Appends `column = int` to WHERE.
+	pub fun WhereEqInt(self, column: String, value: I64) -> DeleteBuilder {
+		self.Where(Cond.Eq(column, SqlParam.Int(value)))
+	}
+
+	/// Appends `column IN (values...)` to WHERE.
+	pub fun WhereIn(self, column: String, values: List[SqlParam]) -> DeleteBuilder {
+		self.Where(Cond.In(column, values))
+	}
+
+	/// Appends `column NOT IN (values...)` to WHERE.
+	pub fun WhereNotIn(self, column: String, values: List[SqlParam]) -> DeleteBuilder {
+		self.Where(Cond.NotIn(column, values))
+	}
+
+	/// Explicitly allows a DELETE without a WHERE clause.
+	pub fun AllowFullTable(self) -> DeleteBuilder {
+		var b = self
+		b.allowFullTable = true
+		b
+	}
+
+	/// Explicit audited opt-in for a full-table DELETE (alias of `AllowFullTable`).
+	pub fun UnsafeDeleteWithoutWhere(self) -> DeleteBuilder {
+		self.AllowFullTable()
+	}
+
+	/// Adds a `RETURNING` column list.
+	pub fun Returning(self, columns: List[String]) -> DeleteBuilder {
+		var b = self
+		b.returning = if columns.Len() == 0 {
+			.None
+		} else {
+			.Some(CloneList[String](columns))
+		}
+		b
+	}
+
+	/// Renders the DELETE statement into caller-owned reusable `outSql` and `outParams` buffers
+	/// with default `SqlLimits`.
+	pub fun BuildInto(self, dialect: Dialect, outSql: List[U8], outParams: List[SqlParam]) -> Unit ! SqlBuilderError {
+		self.BuildWithInto(dialect, SqlLimits.Default(), outSql, outParams)
+	}
+
+	/// Renders the DELETE statement into caller-owned reusable `outSql` and `outParams` buffers
+	/// with explicit `limits`.
+	pub fun BuildWithInto(
+		self,
+		dialect: Dialect,
+		limits: SqlLimits,
+		outSql: List[U8],
+		outParams: List[SqlParam],
+	) -> Unit ! SqlBuilderError {
+		outSql.Clear()
+		outParams.Clear()
+		if self.table.Len() == 0 {
+			return .Err(SqlBuilderError.EmptyQuery("sql-builder: DELETE requires Table(name)"))
+		}
+		let whereLen = CondChainLen(self.wheres)
+		try CheckColumnBudget(OptListLen[String](self.returning), limits)
+		if whereLen == 0 && !self.allowFullTable {
+			return .Err(SqlBuilderError.UnsafeUpdateWithoutWhere("sql-builder: DELETE without WHERE rejected (use Where(...) or explicit AllowFullTable()/UnsafeDeleteWithoutWhere())"))
+		}
+
+		outSql.AppendSlice(b"DELETE FROM ")
+		try AppendIdent(outSql, dialect, self.table)
+		if let .Some(wheres) = self.wheres {
+			outSql.AppendSlice(b" WHERE ")
+			try AppendCondChain(outSql, outParams, dialect, limits, 0, wheres)
+		}
+		if let .Some(ret) = self.returning {
+			if ret.Len() > 0 {
+				outSql.AppendSlice(b" RETURNING ")
+				try AppendColumnList(outSql, dialect, ret)
+			}
+		}
+		try CheckSqlBytes(outSql, limits)
+		.Ok(.())
+	}
+
+	/// Renders the DELETE statement for `dialect` with default `SqlLimits`.
+	pub fun Build(self, dialect: Dialect) -> BuiltSql ! SqlBuilderError {
+		self.BuildWith(dialect, SqlLimits.Default())
+	}
+
+	/// Renders the DELETE statement for `dialect` with explicit `limits`.
+	pub fun BuildWith(self, dialect: Dialect, limits: SqlLimits) -> BuiltSql ! SqlBuilderError {
+		let whereLen = CondChainLen(self.wheres)
+		let outSql = List[U8].WithCapacity(64 + whereLen * 28)
+		let outParams = List[SqlParam].WithCapacity(whereLen * 2 + 4)
+		try self.BuildWithInto(dialect, limits, outSql, outParams)
+		.Ok(BuiltSql{ sql: String.FromBytes(outSql.AsSlice()); params: outParams })
+	}
+}
