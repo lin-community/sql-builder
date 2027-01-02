@@ -146,17 +146,17 @@ lin bench --opt speed --time 100ms --samples 3 .
 
 ## Performance Benchmarks
 
-Measured on `aarch64-macos` (Apple Silicon) with `lin bench --opt speed --time 100ms --samples 3 .` (`Lin 0.22.0`, `0.1.6`, `0 unsafe`, pure Lin):
+Measured on `aarch64-macos` (Apple Silicon) with `lin bench --opt speed --time 80ms --samples 3` (`Lin 0.22.0`, `0.1.7`, `0 unsafe`, pure Lin):
 
-| Benchmark | `0.1.6` Median | Mean | B/op | allocs/op |
+| Benchmark | `0.1.7` Median | Mean | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: |
-| `BenchSelectSimple3Params` | 3.2 us | 3.4 us | 1.4 KB | 12 |
-| `BenchSelectSimple3ParamsInto` (zero-alloc) | 1.4 us | 1.4 us | **0 B** | **0** |
+| `BenchSelectSimple3Params` | 3.0 us | 3.0 us | 1.4 KB | 12 |
+| `BenchSelectSimple3ParamsInto` (zero-alloc) | 1.5 us | 1.5 us | **0 B** | **0** |
 | `BenchSelectComplex10Params2Joins` | 7.8 us | 7.8 us | 3.8 KB | 25 |
-| `BenchSelectComplex10Params2JoinsInto` (zero-alloc) | 4.6 us | 4.6 us | **0 B** | **0** |
-| `BenchInsertBatch100Rows` | 10.3 us | 10.5 us | 16.5 KB | 11 |
-| `BenchInsertBatch100RowsInto` (zero-alloc) | 7.2 us | 7.2 us | **0 B** | **0** |
-| `BenchMigrationPlan100Versions` | 19.5 us | 19.4 us | 9.6 KB | 4 |
+| `BenchSelectComplex10Params2JoinsInto` (zero-alloc) | 4.8 us | 4.8 us | **0 B** | **0** |
+| `BenchInsertBatch100Rows` | 10.0 us | 10.2 us | 16.5 KB | 11 |
+| `BenchInsertBatch100RowsInto` (zero-alloc) | 7.6 us | 7.6 us | **0 B** | **0** |
+| `BenchMigrationPlan100Versions` | 20.1 us | 20.1 us | 9.7 KB | 4 |
 
 Notes:
 - `0.1.6` upgrades fully to `Lin 0.22.0` GA, splits DML (`insert.lin`, `insert_values.lin`, `update.lin`, `delete.lin`) and migration (`migration.lin`, `migration_checksum.lin`, `migration_sort.lin`) into cohesive acyclic modules with 100% SemVer compatibility (`0 breaking`), and keeps zero `unsafe` blocks.
